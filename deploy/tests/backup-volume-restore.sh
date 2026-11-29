@@ -32,6 +32,13 @@ grep -qE '^      PLATFORM_DATA_DIR: /var/lib/fs-enrs/data$' "$COMPOSE" \
   && pass "PLATFORM_DATA_DIR points at the volume" || fail "PLATFORM_DATA_DIR not set to ${DATA}"
 grep -qE '^  enrs-data-init:$' "$COMPOSE" && grep -q 'condition: service_completed_successfully' "$COMPOSE" \
   && pass "one-shot owner fix runs before enrs-backend" || fail "enrs-data-init missing or not awaited"
+grep -qE '^    pull_policy: never$' "$COMPOSE" \
+  && pass "enrs-data-init never pulls its image" || fail "enrs-data-init may try to pull its image"
+GUIDE="${HERE}/../BACKUP_GUIDE.md"
+grep -q ':-omni-enrs-backend' "$GUIDE" \
+  && fail "BACKUP_GUIDE uses a non-existent default image name" || pass "BACKUP_GUIDE takes the image from .env"
+[ "$(grep -c -- '--entrypoint sh' "$GUIDE")" -ge 3 ] \
+  && pass "BACKUP_GUIDE volume commands bypass the image start-up" || fail "BACKUP_GUIDE volume commands would run the app start-up"
 
 if [ "${1:-}" = "--static-only" ]; then
   echo "== static checks only"; [ "$FAILS" -eq 0 ] && exit 0 || exit 1
@@ -50,7 +57,7 @@ docker volume create "$VOL" >/dev/null || { fail "could not create test volume";
 
 # ── 3. Owner fix (as enrs-data-init does) ────────────────────────────────────
 docker run --rm --network none --user 0:0 -v "$VOL:$DATA" --entrypoint sh "$IMAGE" \
-  -c "chown node:node $DATA && chmod 750 $DATA" \
+  -c "chown -R node:node $DATA && chmod 750 $DATA" \
   && pass "owner fix: volume given to node" || fail "owner fix failed"
 
 # ── 4. Container A writes a backup as node ───────────────────────────────────
@@ -71,6 +78,24 @@ read -r SUM_B SUM_R LAYER <<<"$OUT_B"
 [ "$SUM_B" = "$SUM_A" ] && pass "backup survived the container re-create" || fail "backup missing or changed after re-create (${OUT_B})"
 [ "$SUM_R" = "$SUM_A" ] && pass "restored copy is byte-identical" || fail "restored copy differs"
 [ "$LAYER" = "gone" ] && pass "control: a file on the container layer did NOT survive" || fail "control: container-layer file unexpectedly survived"
+
+# ── 5b. BACKUP_GUIDE backup + restore commands, same options as the guide (QA OPS-1) ─
+OUTDIR=$(mktemp -d)
+OUTMNT="$OUTDIR"; command -v cygpath >/dev/null 2>&1 && OUTMNT=$(cygpath -w "$OUTDIR")
+docker run --rm --network none --user 0:0 --entrypoint sh \
+  -v "$VOL:/data:ro" -v "$OUTMNT:/out" "$IMAGE" \
+  -c 'tar -czf /out/guide_backup.tar.gz -C /data .' \
+  && [ -s "$OUTDIR/guide_backup.tar.gz" ] && pass "guide backup command writes a tar.gz" || fail "guide backup command produced no file"
+docker run --rm --network none --user 0:0 --entrypoint sh -v "$VOL:$DATA" "$IMAGE" -c "rm -rf $DATA/config-backups"
+docker run --rm --network none --user 0:0 --entrypoint sh \
+  -v "$VOL:/data" -v "$OUTMNT:/in:ro" "$IMAGE" \
+  -c 'tar -xzf /in/guide_backup.tar.gz -C /data && chown -R node:node /data'
+SUM_G=$(docker run --rm --network none --user node -v "$VOL:$DATA" --entrypoint sh "$IMAGE" -c "
+  sha256sum $DATA/config-backups/dialplan:default/20261129T000000_default.xml | cut -d' ' -f1
+  touch $DATA/config-backups/dialplan:default/after-restore && echo writable")
+[ "$(echo "$SUM_G" | head -1)" = "$SUM_A" ] && [ "$(echo "$SUM_G" | tail -1)" = "writable" ] \
+  && pass "guide restore command: file identical and still writable by node" || fail "guide restore command failed (${SUM_G})"
+rm -rf "$OUTDIR"
 
 # ── 6. What the FS-ENRS health check reports (only with an R1 fs-enrs image) ─
 if docker run --rm --network none --entrypoint sh "$IMAGE" -c 'test -f /app/platform/health/backupPersistence.js' 2>/dev/null; then

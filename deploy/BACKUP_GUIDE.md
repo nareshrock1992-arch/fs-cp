@@ -171,22 +171,43 @@ A writable directory alone is never reported as persistent.
 - The one-shot service `enrs-data-init` gives the volume to the `node` user on every start. It runs as root with
   no network, changes only that directory, and exits.
 
+The commands below use the FS-ENRS backend image named in `.env` (`ENRS_BACKEND_IMAGE`). They bypass the image's
+normal start-up (`--entrypoint sh`, which would otherwise try to migrate the database) and run without network.
+The copies can contain FreeSWITCH settings with passwords: keep `backups/configs` readable by root only (`chmod 700`),
+out of git and off shared storage.
+
 **Back up the volume to a file**
 
 ```bash
 cd /opt/omni/deploy
-docker run --rm -v enrs_platform_data:/data:ro -v "$PWD/backups/configs:/out" ${ENRS_BACKEND_IMAGE:-omni-enrs-backend} \
-  sh -c 'tar -czf /out/enrs_platform_data_$(date +%Y%m%d_%H%M%S).tar.gz -C /data .'
+IMG=$(grep '^ENRS_BACKEND_IMAGE=' .env | cut -d= -f2)
+mkdir -p backups/configs && chmod 700 backups/configs
+docker run --rm --network none --user 0:0 --entrypoint sh \
+  -v enrs_platform_data:/data:ro -v "$PWD/backups/configs:/out" "$IMG" \
+  -c 'tar -czf /out/enrs_platform_data_$(date +%Y%m%d_%H%M%S).tar.gz -C /data .'
+ls -l backups/configs/enrs_platform_data_*.tar.gz
 ```
 
-**Restore the volume from a file** (stop `enrs-backend` first)
+**Restore the volume from a file** (stops `enrs-backend` for a moment; calls are not affected)
 
 ```bash
+cd /opt/omni/deploy
+IMG=$(grep '^ENRS_BACKEND_IMAGE=' .env | cut -d= -f2)
 docker compose stop enrs-backend
-docker run --rm -v enrs_platform_data:/data -v "$PWD/backups/configs:/in:ro" ${ENRS_BACKEND_IMAGE:-omni-enrs-backend} \
-  sh -c 'tar -xzf /in/enrs_platform_data_YYYYMMDD_HHMMSS.tar.gz -C /data'
+docker run --rm --network none --user 0:0 --entrypoint sh \
+  -v enrs_platform_data:/data -v "$PWD/backups/configs:/in:ro" "$IMG" \
+  -c 'tar -xzf /in/enrs_platform_data_YYYYMMDD_HHMMSS.tar.gz -C /data && chown -R node:node /data'
 docker compose up -d enrs-backend
 ```
+
+The restore adds the saved files back; files created after the backup stay (the backup store only grows, so this is
+safe). Files are given back to the `node` user so FS-ENRS can keep writing new backups.
+
+**Before upgrading from a release without this volume:** earlier releases kept backups inside the container
+(`/app/data/config-backups`), where they are lost when the container is replaced. To keep them:
+`docker cp omni-enrs-backend:/app/data/config-backups ./backups/configs/pre-volume-config-backups` before the upgrade.
+FS-ENRS releases from R1 on show **Restorable file backups: Persistent volume** on the Config Center health panel;
+older releases show the backup directory without that check.
 
 **Check that the volume survives a re-create** (laptop or test server with Docker only — never on a customer
 system): `bash deploy/tests/backup-volume-restore.sh`. It uses its own test volume and removes it at the end.
@@ -224,6 +245,11 @@ docker compose exec -T postgres pg_dump -U postgres fs_enrs | gzip > "${BACKUP_D
 # Configs
 cp "${DEPLOY}/.env" "${BACKUP_DIR}/configs/env_${TS}.bak"
 tar -czf "${BACKUP_DIR}/configs/freeswitch_${TS}.tar.gz" "${FS_CONF_DIR}" 2>/dev/null || true
+
+# FS-ENRS restorable configuration backups (named volume enrs_platform_data)
+IMG=$(grep '^ENRS_BACKEND_IMAGE=' "${DEPLOY}/.env" | cut -d= -f2)
+docker run --rm --network none --user 0:0 --entrypoint sh \n  -v enrs_platform_data:/data:ro -v "${BACKUP_DIR}/configs:/out" "$IMG" \n  -c "tar -czf /out/enrs_platform_data_${TS}.tar.gz -C /data ."
+chmod 700 "${BACKUP_DIR}/configs"
 
 echo "Backup complete: ${BACKUP_DIR}"
 ```

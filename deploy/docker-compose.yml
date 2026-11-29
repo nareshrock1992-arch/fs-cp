@@ -229,7 +229,10 @@ services:
     user: "0:0"
     network_mode: none
     restart: "no"
-    entrypoint: ["sh", "-c", "chown node:node /var/lib/fs-enrs/data && chmod 750 /var/lib/fs-enrs/data"]
+    # Never pull: the image is built or loaded locally with enrs-backend (QA OPS-3).
+    pull_policy: never
+    # Recursive, so files restored as root are given back to node too (QA OPS-4).
+    entrypoint: ["sh", "-c", "chown -R node:node /var/lib/fs-enrs/data && chmod 750 /var/lib/fs-enrs/data"]
     volumes:
       - enrs-platform-data:/var/lib/fs-enrs/data:rw
 
