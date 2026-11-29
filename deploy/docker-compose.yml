@@ -44,6 +44,11 @@ volumes:
     driver: local
   redis-data:
     driver: local
+  # FS-ENRS restorable configuration backups (R1, owner decision 7). A NAMED volume with a fixed name, so it is
+  # reattached when the enrs-backend container is replaced (upgrade, re-create). Never remove it with "down -v".
+  enrs-platform-data:
+    name: enrs_platform_data
+    driver: local
 
 ###############################################################################
 # SERVICES
@@ -213,6 +218,25 @@ services:
       options: { max-size: "100m", max-file: "5" }
 
   ##############################################################################
+  # ENRS BACKUP VOLUME — one-shot owner fix (R1)
+  ##############################################################################
+  # A new named volume is created owned by root; enrs-backend runs as "node". This one-shot step (same image,
+  # run as root, no network) gives the volume to "node" and exits. It changes nothing else and is safe to repeat.
+
+  enrs-data-init:
+    image: ${ENRS_BACKEND_IMAGE}
+    container_name: omni-enrs-data-init
+    user: "0:0"
+    network_mode: none
+    restart: "no"
+    # Never pull: the image is built or loaded locally with enrs-backend (QA OPS-3).
+    pull_policy: never
+    # Recursive, so files restored as root are given back to node too (QA OPS-4).
+    entrypoint: ["sh", "-c", "chown -R node:node /var/lib/fs-enrs/data && chmod 750 /var/lib/fs-enrs/data"]
+    volumes:
+      - enrs-platform-data:/var/lib/fs-enrs/data:rw
+
+  ##############################################################################
   # ENRS BACKEND
   ##############################################################################
   # Auto-runs idempotent migrations on every start via docker-entrypoint.sh
@@ -247,10 +271,15 @@ services:
       # Application uploads and logs
       - ./uploads/enrs:/app/uploads:rw
       - ./logs/enrs:/app/logs:rw
+      # Restorable configuration backups (R1): persistent named volume
+      - enrs-platform-data:/var/lib/fs-enrs/data:rw
     environment:
       NODE_ENV: ${NODE_ENV}
       PORT: ${ENRS_BACKEND_PORT}
       LOG_LEVEL: ${LOG_LEVEL}
+      # Configuration backups live on the named volume above (Settings → Platform health shows
+      # "Restorable file backups: Persistent volume" when this is right).
+      PLATFORM_DATA_DIR: /var/lib/fs-enrs/data
 
       CORS_ORIGIN: "https://${SERVER_NAME}"
 
@@ -339,6 +368,8 @@ services:
         condition: service_healthy
       piper:
         condition: service_healthy
+      enrs-data-init:
+        condition: service_completed_successfully
     healthcheck:
       # /health/ready confirms DB + ESL connections (not just process alive)
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${ENRS_BACKEND_PORT}/health/ready || exit 1"]
