@@ -63,10 +63,17 @@ ENRS_API_URL=$(parse_var ENRS_API_URL)
 # ---------------------------------------------------------------------------
 step "Validating .env"
 
-# Each name only once: docker compose silently uses the LAST line, so two lines
-# could mean FreeSWITCH and the backends get different values.
+# Each name only once, as a plain NAME=value line: docker compose silently uses
+# the LAST line (and also reads "export NAME=", " NAME = v", "NAME: v"), so two
+# lines could mean FreeSWITCH and the backends get different values.
 if ! DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" FS_CONF_DIR FS_ESL_PASSWORD INTERNAL_API_KEY ENRS_API_URL)"; then
-  die "${DUP_PROBLEM}\n       Remove the extra lines from ${ENV_FILE}, then run this script again."
+  die "${DUP_PROBLEM}\n       Fix those lines in ${ENV_FILE} (one plain NAME=value line per name), then run this script again."
+fi
+# FS_CONF_DIR is also used by docker compose (volumes): a $ would make compose
+# use a different folder than this script. (FS_ESL_PASSWORD, INTERNAL_API_KEY
+# and ENRS_API_URL refuse $ ` and backslash in their own checks below.)
+if ! INTERP_PROBLEM="$(dotenv_interpolation_problem "${ENV_FILE}" FS_CONF_DIR)"; then
+  die "${INTERP_PROBLEM}\n       Fix it in ${ENV_FILE}, then run this script again."
 fi
 
 [[ -n "${FS_CONF_DIR}" ]]     || die "FS_CONF_DIR is not set in ${ENV_FILE}"

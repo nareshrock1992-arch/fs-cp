@@ -107,13 +107,29 @@ for VAR in "${PARSE_VARS[@]}"; do
 done
 [[ $PARSE_FAIL -eq 0 ]] && info "All .env values parsed cleanly — no comment artifacts"
 
-# Each name only once: docker compose silently uses the LAST line.
+# Each name only once, as a plain NAME=value line: docker compose silently
+# uses the LAST line and also reads "export NAME=", " NAME = v", "NAME: v".
 if DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" "${ENV_NAMES_READ[@]}")"; then
-  pass "No name is set twice in .env"
+  pass "No name is set twice in .env (each one is a plain NAME=value line)"
 else
   while IFS= read -r DUP_LINE; do
     [[ -n "${DUP_LINE}" ]] && fail "${DUP_LINE}"
   done <<< "${DUP_PROBLEM}"
+fi
+
+# $ (and backslash inside double quotes) are changed by docker compose, so this
+# check and the containers would see different values. FS_ESL_PASSWORD is
+# covered by the password rules in section 2.
+INTERP_NAMES=()
+for VAR in "${ENV_NAMES_READ[@]}"; do
+  [[ "${VAR}" == "FS_ESL_PASSWORD" ]] || INTERP_NAMES+=("${VAR}")
+done
+if INTERP_PROBLEM="$(dotenv_interpolation_problem "${ENV_FILE}" "${INTERP_NAMES[@]}")"; then
+  pass "No \$ or escapes in .env values that docker compose would change"
+else
+  while IFS= read -r INTERP_LINE; do
+    [[ -n "${INTERP_LINE}" ]] && fail "${INTERP_LINE}"
+  done <<< "${INTERP_PROBLEM}"
 fi
 
 # A FS_ESL_PASSWORD in the shell environment wins over .env in docker compose.

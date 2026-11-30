@@ -342,6 +342,138 @@ run_prepare "${sb}"; rc=$?
 check "good INTERNAL_API_KEY + ENRS_API_URL still written to vars.xml (exit ${rc})" '[[ ${rc} -eq 0 ]] && grep -qF "FS_INTERNAL_KEY=${K}\"" "${sb}/fsconf/vars.xml" && grep -qF "ENRS_API_URL=http://127.0.0.1:4100\"" "${sb}/fsconf/vars.xml"'
 check "  key not in output" 'no_secret_in "${sb}" "${K}"'
 
+
+# ---------------------------------------------------------------------------
+# Fix round 3 (review of d212721): every assignment form docker compose reads
+# (export, leading spaces/TABs, spaces around =, NAME: v) counts as a setting;
+# only a plain NAME=value line is accepted. $ ` and backslash refused in the
+# vars.xml values; $ in other values compose would change is refused / FAILed.
+# ---------------------------------------------------------------------------
+# set_line SANDBOX NAME RAW_LINE — drop the plain NAME= line, append RAW_LINE
+set_line() { grep -v "^$2=" "$1/deploy/.env" > "$1/env.tmp"; printf '%s\n' "$3" >> "$1/env.tmp"; mv "$1/env.tmp" "$1/deploy/.env"; }
+dotenv_value_of() { grep "^$2=" "$1/deploy/.env" | head -1 | cut -d= -f2-; }
+FORM_MSG() { echo "$1 is not written as a plain line in .env (export, spaces, TABs or a colon). Write it as $1=value on its own line"; }
+
+echo "== non-plain forms of FS_ESL_PASSWORD are refused (prepare) and FAIL (validate)"
+GOOD="$(rand_hex 24)"
+i=0
+for form in "export %s=%s" " %s=%s" "${TAB}%s=%s" "%s = %s" "%s =%s" "%s: %s" "export${TAB}%s=%s"; do
+  i=$((i+1)); line="$(printf "${form}" FS_ESL_PASSWORD "${GOOD}")"
+  lbl="${form//%s/X}"; lbl="${lbl//${TAB}/<TAB>}"; lbl="${lbl// /<SP>}"
+  sb="$(new_sandbox "form-p-${i}" "${GOOD}")"; set_line "${sb}" FS_ESL_PASSWORD "${line}"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: [${lbl}] alone refused, conf + vars.xml unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}"'
+  check "  says 'Write it as FS_ESL_PASSWORD=value on its own line', password not shown" 'grep -qF "$(FORM_MSG FS_ESL_PASSWORD)" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}"'
+  sb="$(new_sandbox "form-v-${i}" "${GOOD}" "${GOOD}")"; set_line "${sb}" FS_ESL_PASSWORD "${line}"
+  run_validate "${sb}"
+  check "validate: [${lbl}] is a FAIL, no 'No name is set twice' PASS" 'grep -qF "$(FORM_MSG FS_ESL_PASSWORD)" "${sb}/out.txt" && grep -q "FAIL.*FS_ESL_PASSWORD is not written as a plain line" "${sb}/out.txt" && ! grep -q "PASS.*No name is set twice" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}"'
+done
+
+echo "== plain line + another form of the same name = set twice"
+OTHER="$(rand_hex 24)"
+for form in "export %s=%s" " %s=%s" "%s = %s" "%s: %s"; do
+  lbl="${form//%s/X}"; lbl="${lbl// /<SP>}"
+  sb="$(new_sandbox "dup2-$RANDOM" "${GOOD}")"; printf "${form}\n" FS_ESL_PASSWORD "${OTHER}" >> "${sb}/deploy/.env"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: plain + [${lbl}] refused as 'set 2 times' (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -qF "FS_ESL_PASSWORD is set 2 times in .env — keep one line" "${sb}/out.txt"'
+  check "  neither password in output" 'no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}"'
+done
+sb="$(new_sandbox "dup2-v" "${GOOD}" "${GOOD}")"; printf 'export FS_ESL_PASSWORD=%s\n' "${OTHER}" >> "${sb}/deploy/.env"
+run_validate "${sb}"
+check "validate: plain + export is 'set 2 times' FAIL" 'grep -q "FAIL.*FS_ESL_PASSWORD is set 2 times" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}"'
+
+echo "== the other names prepare reads: non-plain forms refused too"
+for name in INTERNAL_API_KEY ENRS_API_URL FS_CONF_DIR; do
+  sb="$(new_sandbox "form-o-${name}" "${GOOD}")"
+  v="$(dotenv_value_of "${sb}" "${name}")"; set_line "${sb}" "${name}" "export ${name}=${v}"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: export ${name}= refused, nothing written (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -qF "$(FORM_MSG "${name}")" "${sb}/out.txt"'
+done
+sb="$(new_sandbox "form-o-redis" "${GOOD}" "${GOOD}")"; set_line "${sb}" REDIS_PASSWORD "REDIS_PASSWORD: ${REDIS_SECRET}"
+run_validate "${sb}"
+check "validate: 'REDIS_PASSWORD: v' is a FAIL, value not shown" 'grep -qF "$(FORM_MSG REDIS_PASSWORD)" "${sb}/out.txt" && no_secret_in "${sb}" "${REDIS_SECRET}"'
+
+echo "== comment lines do not count"
+for cm in "#FS_ESL_PASSWORD=%s" "# FS_ESL_PASSWORD=%s" "  #FS_ESL_PASSWORD=%s"; do
+  sb="$(new_sandbox "cmline-$RANDOM" "${GOOD}")"
+  { printf "${cm}\n" "${OTHER}"; cat "${sb}/deploy/.env"; } > "${sb}/env.tmp"; mv "${sb}/env.tmp" "${sb}/deploy/.env"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: commented line + plain line accepted, plain value written (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && no_secret_in "${sb}" "${OTHER}"'
+done
+sb="$(new_sandbox "cmline-v" "${GOOD}" "${GOOD}")"; printf '#FS_ESL_PASSWORD=%s\n' "${OTHER}" >> "${sb}/deploy/.env"
+run_validate "${sb}"
+check "validate: commented line + plain -> 'No name is set twice' PASS + match PASS" 'grep -q "PASS.*No name is set twice" "${sb}/out.txt" && grep -q "PASS.*password matches" "${sb}/out.txt"'
+sb="$(new_sandbox "near-name" "${GOOD}")"; printf 'FS_ESL_PASSWORD_OLD=%s\nXFS_ESL_PASSWORD=%s\n' "${OTHER}" "${OTHER}" >> "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "prepare: FS_ESL_PASSWORD_OLD= / XFS_ESL_PASSWORD= are other names, accepted (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]]'
+
+echo "== \$ backtick backslash in INTERNAL_API_KEY / ENRS_API_URL: refused, vars.xml unchanged"
+i=0
+BT='`'; BS='\'; DL='$'
+for mid in "${DL}" "${DL}${DL}" "${DL}{HOME}" "${BT}" "${BS}"; do
+  i=$((i+1)); lbl="${mid//${BS}/<backslash>}"
+  for q in none single double; do
+    K="$(rand_hex 12)${mid}$(rand_hex 12)"
+    case "${q}" in single) KV="'${K}'" ;; double) KV="\"${K}\"" ;; *) KV="${K}" ;; esac
+    sb="$(new_sandbox "ikd-${i}-${q}" "${GOOD}")"; set_env "${sb}" INTERNAL_API_KEY "${KV}"
+    run_prepare "${sb}"; rc=$?
+    check "INTERNAL_API_KEY with [${lbl}] (${q} quotes): refused, vars.xml + conf unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -q "INTERNAL_API_KEY has a character that is not allowed" "${sb}/out.txt" && no_secret_in "${sb}" "${K}"'
+    sb="$(new_sandbox "urld-${i}-${q}" "${GOOD}")"; U="http://127.0.0.1:4100/a${mid}b"
+    case "${q}" in single) U="'${U}'" ;; double) U="\"${U}\"" ;; esac
+    set_env "${sb}" ENRS_API_URL "${U}"
+    run_prepare "${sb}"; rc=$?
+    check "ENRS_API_URL with [${lbl}] (${q} quotes): refused, vars.xml + conf unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -q "ENRS_API_URL has a character that is not allowed" "${sb}/out.txt"'
+  done
+done
+
+echo "== \$ in FS_CONF_DIR (prepare) and other values validate reads"
+sb="$(new_sandbox "confdir-dollar" "${GOOD}")"; set_env "${sb}" FS_CONF_DIR "${sb}/fsconf${DL}X"
+run_prepare "${sb}"; rc=$?
+check "prepare: FS_CONF_DIR with \$ refused before any write (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -q "FS_CONF_DIR has a \\$ sign" "${sb}/out.txt"'
+RP="$(rand_hex 10)${DL}$(rand_hex 10)"
+sb="$(new_sandbox "redis-dollar" "${GOOD}" "${GOOD}")"; set_env "${sb}" REDIS_PASSWORD "${RP}"
+run_validate "${sb}"
+check "validate: REDIS_PASSWORD with \$ (no quotes) is a FAIL, value not shown" 'grep -q "FAIL.*REDIS_PASSWORD has a \\$ sign" "${sb}/out.txt" && no_secret_in "${sb}" "${RP}"'
+sb="$(new_sandbox "redis-dollar-dq" "${GOOD}" "${GOOD}")"; set_env "${sb}" REDIS_PASSWORD "\"${RP}\""
+run_validate "${sb}"
+check "validate: REDIS_PASSWORD with \$ in double quotes is a FAIL" 'grep -q "FAIL.*REDIS_PASSWORD has a \\$ sign" "${sb}/out.txt"'
+sb="$(new_sandbox "redis-dollar-sq" "${GOOD}" "${GOOD}")"; set_env "${sb}" REDIS_PASSWORD "'${RP}'"
+run_validate "${sb}"
+check "validate: REDIS_PASSWORD with \$ in single quotes is fine (compose keeps it as is)" '! grep -q "REDIS_PASSWORD has a" "${sb}/out.txt" && grep -q "PASS.*No \\$ or escapes" "${sb}/out.txt"'
+RB="$(rand_hex 10)${BS}n$(rand_hex 10)"
+sb="$(new_sandbox "redis-bs-dq" "${GOOD}" "${GOOD}")"; set_env "${sb}" REDIS_PASSWORD "\"${RB}\""
+run_validate "${sb}"
+check "validate: REDIS_PASSWORD with backslash in double quotes is a FAIL" 'grep -q "FAIL.*REDIS_PASSWORD has a backslash inside double quotes" "${sb}/out.txt" && no_secret_in "${sb}" "${RB}"'
+sb="$(new_sandbox "redis-bs-unq" "${GOOD}" "${GOOD}")"; set_env "${sb}" REDIS_PASSWORD "${RB}"
+run_validate "${sb}"
+check "validate: REDIS_PASSWORD with backslash, no quotes, is fine (compose keeps it as is)" '! grep -q "REDIS_PASSWORD has a" "${sb}/out.txt"'
+sb="$(new_sandbox "interp-none" "${GOOD}" "${GOOD}")"
+run_validate "${sb}"
+check "validate: normal .env -> 'No \$ or escapes' PASS" 'grep -q "PASS.*No \\$ or escapes in .env values" "${sb}/out.txt"'
+
+echo "== FS_ESL_PASSWORD in the shell (kept as a WARN, regression)"
+SHELLPW="$(rand_hex 24)"
+sb="$(new_sandbox "shell-r3" "${GOOD}" "${GOOD}")"
+FS_ESL_PASSWORD="${SHELLPW}" run_validate "${sb}"
+check "validate: WARN, not FAIL, shell value not shown" 'grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt" && ! grep -q "FAIL.*shell environment" "${sb}/out.txt" && no_secret_in "${sb}" "${SHELLPW}"'
+sb="$(new_sandbox "shell-r3p" "${GOOD}")"
+FS_ESL_PASSWORD="${SHELLPW}" run_prepare "${sb}"; rc=$?
+check "prepare: writes the .env value, not the shell value (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && no_secret_in "${sb}" "${SHELLPW}"'
+
+echo "== legit configs still work"
+for kind in hex b64; do
+  if [[ "${kind}" == hex ]]; then P="$(rand_hex 24)"; else P="$(rand_mixed)"; fi
+  sb="$(new_sandbox "legit-${kind}" "${P}")"
+  run_prepare "${sb}"; rc=$?
+  cp "$(conf_x "${sb}")" "${sb}/first.xml"
+  run_prepare "${sb}"; rc2=$?
+  check "${kind}: accepted, re-run leaves event_socket.conf.xml byte-identical (exit ${rc}/${rc2})" '[[ ${rc} -eq 0 && ${rc2} -eq 0 && "$(conf_pw "${sb}")" == "${P}" ]] && cmp -s "${sb}/first.xml" "$(conf_x "${sb}")"'
+done
+sb="$(new_sandbox "legit-example" "${GOOD}")"
+cp "${SRC_SCRIPTS}/../.env.example" "${sb}/deploy/.env"
+run_validate "${sb}"
+check ".env.example: no duplicate / form / \$ FAIL (placeholders FAIL as before)" 'grep -q "PASS.*No name is set twice" "${sb}/out.txt" && grep -q "PASS.*No \\$ or escapes" "${sb}/out.txt" && grep -q "FAIL.*still the placeholder" "${sb}/out.txt"'
+
 echo ""
 echo "RESULT: ${PASSED} passed, ${FAILED} failed"
 if [[ ${FAILED} -eq 0 ]]; then exit 0; else exit 1; fi

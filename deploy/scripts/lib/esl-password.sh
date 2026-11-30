@@ -142,12 +142,31 @@ esl_password_fingerprint() {
   fi
 }
 
+# dotenv_setting_re NAME
+# Extended regex for every line docker compose reads as a setting of NAME:
+#   NAME=v   export NAME=v   leading spaces/TABs   NAME = v   NAME: v
+# (Compose v5.4.0 accepts all of these; the last one wins.) "#NAME=..." is a
+# comment and does not match.
+dotenv_setting_re() {
+  printf '^[[:space:]]*(export[[:space:]]+)?%s[[:space:]]*[=:]' "${1}"
+}
+
+# dotenv_raw_value FILE NAME
+# The value part of the LAST setting line of NAME (any form above), with a
+# trailing CR and a " #comment" (space(s) then #) removed. Quotes are kept.
+dotenv_raw_value() {
+  local file="${1}" name="${2}"
+  grep -E "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null | tail -n 1 \
+    | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*[=:]//; s/\r\$//; s/ +#.*\$//" || true
+}
+
 # dotenv_value FILE NAME
 # Prints the value of NAME from a .env file, read the way docker compose
 # reads it, so the scripts see the same value the containers get:
-#   - the LAST line "NAME=..." wins (like docker compose). The scripts refuse
-#     a .env that sets the same name twice (see dotenv_duplicate_problem), so
-#     in practice there is only one line.
+#   - the LAST setting line wins (like docker compose). The scripts refuse a
+#     .env that sets the same name twice, or in any other form than a plain
+#     NAME=value line (see dotenv_duplicate_problem), so in practice there is
+#     exactly one plain line.
 #   - a trailing CR is removed (file saved with Windows CRLF line endings)
 #   - " #comment" (space(s) then #) after the value is removed. A TAB before
 #     # is NOT a comment for docker compose either: the TAB and # stay in the
@@ -155,11 +174,12 @@ esl_password_fingerprint() {
 #   - ONE matching pair of outer quotes ("..." or '...') is removed
 # Any other quote stays in the value (and the ESL password rules then refuse
 # it), so the value written to FreeSWITCH is never silently different from
-# the value docker compose passes to the backends.
+# the value docker compose passes to the backends. $ and backslash are
+# checked separately (esl_password_problem, vars_xml_value_problem,
+# dotenv_interpolation_problem).
 dotenv_value() {
-  local file="${1}" name="${2}" v
-  v="$(grep -E "^${name}=" "${file}" 2>/dev/null | tail -n 1 | cut -d= -f2- \
-        | sed -E 's/\r$//; s/ +#.*$//')" || true
+  local v
+  v="$(dotenv_raw_value "${1}" "${2}")"
   if (( ${#v} >= 2 )); then
     if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]] \
        || [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
@@ -170,18 +190,57 @@ dotenv_value() {
 }
 
 # dotenv_duplicate_problem FILE NAME...
-# For every NAME that has more than one "NAME=" line in FILE, prints
-#   "NAME is set N times in .env — keep one line"
-# and returns 1. Prints nothing and returns 0 if every NAME appears at most
-# once. (docker compose silently uses the last line; one line removes any
-# doubt about which value the containers and FreeSWITCH get.)
+# Every line docker compose reads as a setting of NAME counts (see
+# dotenv_setting_re; "#NAME=" comment lines do not). For every NAME that
+#   - has 2 or more such lines, prints
+#       "NAME is set N times in .env — keep one line"
+#   - is written in any other form than "NAME=value" at the start of the line
+#     (export, spaces/TABs before the name or around =, a colon), prints
+#       "NAME is not written as a plain line in .env (...). Write it as NAME=value on its own line"
+# and returns 1. Prints nothing and returns 0 if every NAME is set at most
+# once, as NAME=value. (docker compose silently uses the last line; one plain
+# line removes any doubt about which value the containers and FreeSWITCH
+# get.) Never prints a value.
 dotenv_duplicate_problem() {
-  local file="${1}" name n rc=0
+  local file="${1}" name n plain rc=0
   shift
   for name in "$@"; do
-    n="$(grep -cE "^${name}=" "${file}" 2>/dev/null)" || true
+    n="$(grep -cE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null)" || true
+    plain="$(grep -cE "^${name}=" "${file}" 2>/dev/null)" || true
     if (( ${n:-0} > 1 )); then
       echo "${name} is set ${n} times in $(basename "${file}") — keep one line"
+      rc=1
+    fi
+    if (( ${n:-0} > ${plain:-0} )); then
+      echo "${name} is not written as a plain line in $(basename "${file}") (export, spaces, TABs or a colon). Write it as ${name}=value on its own line"
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+# dotenv_interpolation_problem FILE NAME...
+# docker compose changes some .env values on the way to the containers
+# (checked with Compose v5.4.0):
+#   - $ starts a variable ($X, ${X}) and $$ becomes $, unless the whole value
+#     is in single quotes
+#   - inside double quotes a backslash starts an escape (\n, \t, ...)
+# The scripts read the value as written, so they would check or use a
+# different value than the containers get. For every NAME where that can
+# happen, prints a plain reason (never the value) and returns 1.
+dotenv_interpolation_problem() {
+  local file="${1}" name v rc=0
+  shift
+  for name in "$@"; do
+    v="$(dotenv_raw_value "${file}" "${name}")"
+    if (( ${#v} >= 2 )) && [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+      continue
+    fi
+    if [[ "${v}" == *'$'* ]]; then
+      echo "${name} has a \$ sign in $(basename "${file}"). docker compose reads \$ as the start of a variable, so the containers would get a different value. Remove it, or put the whole value in single quotes"
+      rc=1
+    elif [[ "${v:0:1}" == '"' && "${v}" == *'\'* ]]; then
+      echo "${name} has a backslash inside double quotes in $(basename "${file}"). docker compose reads it as an escape, so the containers would get a different value. Remove it, or use single quotes"
       rc=1
     fi
   done
@@ -190,12 +249,19 @@ dotenv_duplicate_problem() {
 
 # vars_xml_value_problem NAME VALUE [HINT]
 # Values written into FreeSWITCH vars.xml (an XML attribute) must not contain
-# " ' < > & or whitespace. Prints a plain reason (never the value) and returns
-# 1 if VALUE has one of them; prints nothing and returns 0 otherwise.
+# " ' < > & or whitespace, and also no $ ` or backslash: docker compose
+# (.env) and FreeSWITCH ($${...} in vars.xml) read them as variables or
+# escapes, so FreeSWITCH and the backends could get different values.
+# Prints a plain reason (never the value) and returns 1 if VALUE has one of
+# them; prints nothing and returns 0 otherwise.
 vars_xml_value_problem() {
   local name="${1}" value="${2-}" hint="${3-}" bad_re="[\"'<>&[:space:]]"
   if [[ "${value}" =~ ${bad_re} ]]; then
     echo "${name} has a character that is not allowed in FreeSWITCH vars.xml (quotes \" ', < > &, spaces or tabs).${hint:+ ${hint}}"
+    return 1
+  fi
+  if [[ "${value}" == *'$'* || "${value}" == *'`'* || "${value}" == *'\'* ]]; then
+    echo "${name} has a character that is not allowed (\$, backtick or backslash): docker compose and FreeSWITCH read them as variables or escapes, so FreeSWITCH and the backends could get different values.${hint:+ ${hint}}"
     return 1
   fi
   return 0
