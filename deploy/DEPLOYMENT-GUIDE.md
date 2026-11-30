@@ -271,7 +271,7 @@ This script:
 - Writes `FS_INTERNAL_KEY` and `ENRS_API_URL` into FreeSWITCH `vars.xml`
 - Reloads FreeSWITCH configuration if it is running
 
-**This script will fail and refuse to continue** if `FS_ESL_PASSWORD` is still `CHANGE_ME_esl_password`. Set the real value in `.env` first.
+**This script will fail and refuse to continue** if `FS_ESL_PASSWORD` is still the `CHANGE_ME` placeholder, is `ClueCon`, is shorter than 16 characters, or has characters other than letters, digits and `. _ - + = / @ % : , ~`. Generate one with `openssl rand -hex 24` and set it in `.env` first.
 
 After running, verify:
 ```bash
@@ -770,7 +770,7 @@ fs_cli -x "status"                # FreeSWITCH must be running
 **Common causes:**
 - FreeSWITCH is not running (`service freeswitch start`)
 - `event_socket.conf.xml` has a different password than `FS_ESL_PASSWORD` in `.env`
-- FreeSWITCH ESL is not listening on `127.0.0.1` or `0.0.0.0`
+- FreeSWITCH ESL listens only on `127.0.0.1` (right for backends on the same host, but Docker containers cannot reach it) — see `TROUBLESHOOTING.md` → "ESL from Docker"
 
 **Fix:**
 ```bash

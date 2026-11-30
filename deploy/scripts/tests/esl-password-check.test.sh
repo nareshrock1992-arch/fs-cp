@@ -140,6 +140,128 @@ check "  XML password not in output" 'no_secret_in "${sb}" "${XMLPW}"'
 check "  shows lengths/fingerprints instead" 'grep -q "XML has:  (48 chars" "${sb}/out.txt"'
 check "  REDIS_PASSWORD not in output" 'no_secret_in "${sb}" "${REDIS_SECRET}"'
 
+
+# ---------------------------------------------------------------------------
+# Fix round 1 (review of 53b0824): .env quoting like docker compose, CRLF .env,
+# lower-case placeholder, no hash for weak values, honest listen-ip and fs_cli
+# messages.
+# ---------------------------------------------------------------------------
+conf_x() { echo "$1/fsconf/autoload_configs/event_socket.conf.xml"; }
+sha8() { printf '%s' "$1" | sha256sum | cut -c1-8; }
+CR="$(printf '\r')"
+# fs_cli stubs: a login failure looks like the real fs_cli message.
+AUTHFAIL="${WORK}/stub-authfail"; mkdir -p "${AUTHFAIL}"
+printf '#!/usr/bin/env bash\necho "[ERROR] fs_cli.c:1679 main() Error Connecting [Authentication Failed]" >&2\nexit 255\n' > "${AUTHFAIL}/fs_cli"
+# status + reload work (old password), later calls fail (new password loaded)
+AFTERRELOAD="${WORK}/stub-afterreload"; mkdir -p "${AFTERRELOAD}"
+{
+  echo '#!/usr/bin/env bash'
+  echo 'case "$2" in'
+  echo '  status|reloadxml|"reload mod_event_socket") echo "UP 0 years, 0 days"; exit 0 ;;'
+  echo '  *) echo "[ERROR] fs_cli.c:1679 main() Error Connecting [Authentication Failed]" >&2; exit 255 ;;'
+  echo 'esac'
+} > "${AFTERRELOAD}/fs_cli"
+chmod +x "${AUTHFAIL}/fs_cli" "${AFTERRELOAD}/fs_cli"
+run_prepare_with()  { PATH="$2:${PATH}" bash "$1/deploy/scripts/prepare-freeswitch.sh" > "$1/out.txt" 2>&1; }
+run_validate_with() { PATH="$2:${PATH}" bash "$1/deploy/scripts/validate-deployment.sh" > "$1/out.txt" 2>&1; }
+
+echo "== .env quotes are read like docker compose (one outer pair only)"
+for q in DQ SQ; do
+  if [[ "${q}" == DQ ]]; then qc='"'; else qc="'"; fi
+  P="$(rand_hex 9)${qc}$(rand_hex 9)"
+  sb="$(new_sandbox "q-mid-$RANDOM" "${P}")"
+  run_prepare "${sb}"; rc=$?
+  check "embedded ${q} quote is refused, not dropped (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]]'
+  check "  says the character is not allowed" 'grep -q "character that is not allowed" "${sb}/out.txt"'
+  check "  password not in output" 'no_secret_in "${sb}" "${P}"'
+  GOOD="$(rand_hex 24)"
+  sb="$(new_sandbox "q-outer-$RANDOM" "${qc}${GOOD}${qc}")"
+  run_prepare "${sb}"; rc=$?
+  check "outer ${q} quote pair accepted, written without quotes (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]]'
+done
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "q-outer-cm" "\"${GOOD}\"   # (REQUIRED)")"
+run_prepare "${sb}"; rc=$?
+check "outer quotes + #comment accepted, exact (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]]'
+P="$(rand_hex 24)"; SQ1="'"
+sb="$(new_sandbox "q-mixed" "\"${P}${SQ1}")"
+run_prepare "${sb}"; rc=$?
+check "mismatched outer quotes refused (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]]'
+P="$(rand_hex 9)\"$(rand_hex 9)"; PS="${P//\"/}"
+sb="$(new_sandbox "q-val" "${P}" "${PS}")"
+run_validate "${sb}"
+check "validate: embedded quote is a rules FAIL" 'grep -q "FAIL.*character that is not allowed" "${sb}/out.txt"'
+check "  and no false match PASS against the quote-less conf" '! grep -q "PASS.*password matches" "${sb}/out.txt" && grep -q "FAIL.*does NOT match" "${sb}/out.txt"'
+
+echo "== .env saved with Windows CRLF line endings"
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "crlf-p" "${GOOD}")"; sed -i 's/$/\r/' "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "CRLF .env accepted (exit ${rc})" '[[ ${rc} -eq 0 ]]'
+check "  password written exactly, no CR in the conf" '[[ "$(conf_pw "${sb}")" == "${GOOD}" ]] && ! grep -qF "${CR}" "$(conf_x "${sb}")"'
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "crlf-v" "${GOOD}" "${GOOD}")"; sed -i 's/$/\r/' "${sb}/deploy/.env"
+run_validate "${sb}"
+check "CRLF .env: validate rules PASS + match PASS" 'grep -q "PASS.*meets the password rules" "${sb}/out.txt" && grep -q "PASS.*password matches" "${sb}/out.txt"'
+
+echo "== placeholder in any upper/lower case"
+for pw in change_me_esl_password_long Change_Me_esl_password_xx; do
+  sb="$(new_sandbox "ph-$RANDOM" "${pw}")"
+  run_prepare "${sb}"; rc=$?
+  check "prepare refuses ${pw} as placeholder (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && grep -q "still the placeholder" "${sb}/out.txt"'
+  sb="$(new_sandbox "phv-$RANDOM" "${pw}" "${pw}")"
+  run_validate "${sb}"
+  check "validate FAILs ${pw} as placeholder" 'grep -q "FAIL.*still the placeholder" "${sb}/out.txt"'
+done
+
+echo "== mismatch output: hash only for values that meet the rules"
+XMLPW="$(rand_hex 24)"
+sb="$(new_sandbox "fp-weak" "ClueCon" "${XMLPW}")"
+run_validate "${sb}"
+check "good XML value: length + sha256 prefix" 'grep -qF "XML has:  (48 chars, sha256 $(sha8 "${XMLPW}"))" "${sb}/out.txt"'
+check "weak .env value (ClueCon): length only, no hash" 'grep -qF ".env has: (7 chars, does not meet the password rules)" "${sb}/out.txt"'
+check "  sha256 prefix of ClueCon not in output" '! grep -q "$(sha8 ClueCon)" "${sb}/out.txt"'
+sb="$(new_sandbox "fp-weak2" "$(rand_hex 24)" "short1234")"
+run_validate "${sb}"
+check "weak XML value (short1234): length only, no hash" 'grep -qF "XML has:  (9 chars, does not meet the password rules)" "${sb}/out.txt" && ! grep -q "$(sha8 short1234)" "${sb}/out.txt"'
+
+echo "== listen-ip messages (message only, conf listen-ip/ACL untouched)"
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "li-lo" "${GOOD}")"
+run_prepare "${sb}"
+check "127.0.0.1: says right for same-host (pm2) backends" 'grep -q "right when the backends run on this same host" "${sb}/out.txt"'
+check "  says Docker cannot reach it, points to TROUBLESHOOTING" 'grep -q "Docker containers cannot reach 127.0.0.1" "${sb}/out.txt" && grep -q "ESL from Docker" "${sb}/out.txt"'
+check "  no longer claims it is fine for Docker" '! grep -q "acceptable for Docker" "${sb}/out.txt"'
+for ip in 0.0.0.0 '::'; do
+  sb="$(new_sandbox "li-any-$RANDOM" "${GOOD}")"
+  sed -i "s/name=\"listen-ip\" value=\"127.0.0.1\"/name=\"listen-ip\" value=\"${ip}\"/" "$(conf_x "${sb}")"
+  cp "$(conf_x "${sb}")" "${sb}/before.xml"
+  run_prepare "${sb}"; rc=$?
+  check "listen-ip ${ip}: reminds esl_clients ACL + firewall (exit ${rc})" 'grep -q "esl_clients ACL" "${sb}/out.txt" && grep -q "firewall" "${sb}/out.txt"'
+  check "  listen-ip and ACL lines unchanged" '[[ "$(diff "${sb}/before.xml" "$(conf_x "${sb}")" | grep -c "^[<>]")" == 2 ]] && grep -qF "listen-ip\" value=\"${ip}\"" "$(conf_x "${sb}")" && grep -q "apply-inbound-acl\" value=\"loopback.auto\"" "$(conf_x "${sb}")"'
+done
+
+echo "== fs_cli login failure is not reported as FreeSWITCH not running"
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "fc-auth" "${GOOD}")"
+run_prepare_with "${sb}" "${AUTHFAIL}"; rc=$?
+check "prepare: says fs_cli could not log in (exit ${rc})" '[[ ${rc} -eq 0 ]] && grep -q "fs_cli could not log in" "${sb}/out.txt"'
+check "  points to /etc/fs_cli.conf" 'grep -q "/etc/fs_cli.conf" "${sb}/out.txt"'
+check "  does not say FreeSWITCH is not running" '! grep -q "FreeSWITCH is not running" "${sb}/out.txt"'
+check "  password not in output" 'no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "fc-after" "${GOOD}")"
+run_prepare_with "${sb}" "${AFTERRELOAD}"; rc=$?
+check "prepare: reload ok, then fs_cli login fails -> fs_cli hint, no FS-restart hint (exit ${rc})" \
+  'grep -q "Configuration reloaded" "${sb}/out.txt" && grep -q "fs_cli could not log in" "${sb}/out.txt" && ! grep -q "may need FS restart" "${sb}/out.txt"'
+check "  password not in output" 'no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "fc-down" "${GOOD}")"
+run_prepare "${sb}"
+check "prepare: fs_cli fails without login error -> still not running" 'grep -q "FreeSWITCH is not running" "${sb}/out.txt" && ! grep -q "fs_cli could not log in" "${sb}/out.txt"'
+sb="$(new_sandbox "fc-val" "${GOOD}" "${GOOD}")"
+run_validate_with "${sb}" "${AUTHFAIL}"
+check "validate: fs_cli login failure reported as such" 'grep -q "FAIL.*fs_cli could not log in" "${sb}/out.txt" && ! grep -q "password mismatch or FS not running" "${sb}/out.txt"'
+check "  password not in output" 'no_secret_in "${sb}" "${GOOD}"'
+
 echo ""
 echo "RESULT: ${PASSED} passed, ${FAILED} failed"
 if [[ ${FAILED} -eq 0 ]]; then exit 0; else exit 1; fi

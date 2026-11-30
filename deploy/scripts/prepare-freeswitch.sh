@@ -46,12 +46,10 @@ ENV_FILE="${DEPLOY_DIR}/.env"
 # shellcheck source=lib/esl-password.sh
 source "${SCRIPT_DIR}/lib/esl-password.sh"
 
+# Read a value from .env the way docker compose does (trailing CR, " #comment"
+# and one pair of outer quotes removed; see dotenv_value in lib/esl-password.sh).
 parse_var() {
-  grep -E "^${1}=" "${ENV_FILE}" \
-    | head -1 \
-    | cut -d= -f2- \
-    | sed -E 's/[[:space:]]+#.*$//' \
-    | tr -d '"'"'"
+  dotenv_value "${ENV_FILE}" "${1}"
 }
 
 FS_CONF_DIR=$(parse_var FS_CONF_DIR)
@@ -111,14 +109,19 @@ else
   fi
 fi
 
-# Verify listen-ip
+# Verify listen-ip (message only; this script never changes listen-ip or the ACL)
 LISTEN_IP=$(grep 'name="listen-ip"' "${ESL_CONF}" 2>/dev/null | grep -o 'value="[^"]*"' | cut -d'"' -f2 || echo "unset")
 info "listen-ip is: ${LISTEN_IP}"
-if [[ "${LISTEN_IP}" == "127.0.0.1" || "${LISTEN_IP}" == "0.0.0.0" || "${LISTEN_IP}" == "::" ]]; then
-  success "listen-ip is acceptable for Docker containers via host.docker.internal"
+if [[ "${LISTEN_IP}" == "127.0.0.1" ]]; then
+  success "listen-ip 127.0.0.1 is right when the backends run on this same host (pm2)"
+  info "Backends in Docker containers cannot reach 127.0.0.1 — see deploy/TROUBLESHOOTING.md (ESL from Docker)"
+elif [[ "${LISTEN_IP}" == "0.0.0.0" || "${LISTEN_IP}" == "::" ]]; then
+  warn "listen-ip ${LISTEN_IP} listens on every network card of this server"
+  warn "Allow only this host and the Docker network with the esl_clients ACL, and block port 8021 in the firewall"
+  warn "  — see deploy/TROUBLESHOOTING.md (ESL from Docker)"
 else
   warn "listen-ip is '${LISTEN_IP}' — Docker containers connect via host.docker.internal:8021"
-  warn "Ensure the host firewall allows the Docker bridge (172.30.0.0/24) to reach port 8021"
+  warn "Allow the Docker network (172.30.0.0/24) with the esl_clients ACL and the firewall — see deploy/TROUBLESHOOTING.md (ESL from Docker)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -157,19 +160,44 @@ write_var "${VARS_XML}" "ENRS_API_URL"    "${ENRS_API_URL}"
 # ---------------------------------------------------------------------------
 step "FreeSWITCH reload"
 
-if command -v fs_cli &>/dev/null && fs_cli -x "status" &>/dev/null 2>&1; then
+FS_CLI_OUT=""
+FS_CLI_RC=1
+if command -v fs_cli &>/dev/null; then
+  FS_CLI_OUT="$(fs_cli -x "status" 2>&1)" && FS_CLI_RC=0 || FS_CLI_RC=$?
+fi
+
+if [[ ${FS_CLI_RC} -eq 0 ]]; then
   info "FreeSWITCH is running — reloading configuration"
   fs_cli -x "reloadxml"            2>&1 | grep -v "^$" | sed 's/^/    /' || true
   fs_cli -x "reload mod_event_socket" 2>&1 | grep -v "^$" | sed 's/^/    /' || true
   success "Configuration reloaded"
 
   info "Verifying Lua variables:"
-  KEY_CHECK=$(fs_cli -x "global_getvar FS_INTERNAL_KEY" 2>/dev/null | head -1 || echo "")
-  URL_CHECK=$(fs_cli -x "global_getvar ENRS_API_URL"    2>/dev/null | head -1 || echo "")
-  [[ -n "${KEY_CHECK}" && "${KEY_CHECK}" != "REPLACE_WITH_RANDOM_HEX_32" ]] \
-    && success "FS_INTERNAL_KEY is set" || warn "FS_INTERNAL_KEY not visible — may need FS restart"
-  [[ -n "${URL_CHECK}" ]] \
-    && success "ENRS_API_URL = ${URL_CHECK}" || warn "ENRS_API_URL not visible — may need FS restart"
+  # stdout = the value, stderr = fs_cli errors (kept apart so an error message
+  # is never mistaken for a value).
+  FS_CLI_ERR="$(mktemp)"
+  KEY_CHECK=$(fs_cli -x "global_getvar FS_INTERNAL_KEY" 2>>"${FS_CLI_ERR}" | head -1 || true)
+  URL_CHECK=$(fs_cli -x "global_getvar ENRS_API_URL"    2>>"${FS_CLI_ERR}" | head -1 || true)
+  FS_CLI_ERRTEXT="$(cat "${FS_CLI_ERR}")"; rm -f "${FS_CLI_ERR}"
+  if fs_cli_login_failed "${FS_CLI_ERRTEXT}${KEY_CHECK}${URL_CHECK}"; then
+    # Expected right after a password change: mod_event_socket now uses the
+    # new password, fs_cli still sends the old one.
+    warn "${FS_CLI_LOGIN_HINT}"
+    warn "FreeSWITCH now uses FS_ESL_PASSWORD from .env — put that one in the fs_cli config."
+    info "Then check: fs_cli -x \"global_getvar FS_INTERNAL_KEY\" and fs_cli -x \"global_getvar ENRS_API_URL\""
+  else
+    [[ -n "${KEY_CHECK}" && "${KEY_CHECK}" != "REPLACE_WITH_RANDOM_HEX_32" ]] \
+      && success "FS_INTERNAL_KEY is set" || warn "FS_INTERNAL_KEY not visible — may need FS restart"
+    [[ -n "${URL_CHECK}" ]] \
+      && success "ENRS_API_URL = ${URL_CHECK}" || warn "ENRS_API_URL not visible — may need FS restart"
+  fi
+  info "fs_cli has its own copy of the ESL password: keep /etc/fs_cli.conf (or ~/.fs_cli_conf) in step with FS_ESL_PASSWORD"
+elif fs_cli_login_failed "${FS_CLI_OUT}"; then
+  warn "${FS_CLI_LOGIN_HINT}"
+  warn "Nothing was reloaded: FreeSWITCH still uses the password it had before this run."
+  warn "Put that password in the fs_cli config and run this script again (it then reloads FreeSWITCH),"
+  warn "then put the new FS_ESL_PASSWORD in the fs_cli config."
+  warn "(The reload drops connected ESL clients for a moment — backends reconnect — but not calls.)"
 else
   warn "FreeSWITCH is not running or fs_cli is unavailable"
   info "Configuration changes will take effect on next FreeSWITCH start"

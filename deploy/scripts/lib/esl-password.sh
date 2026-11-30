@@ -6,7 +6,7 @@
 # no network needed.
 #
 # Rules for FS_ESL_PASSWORD:
-#   - not empty, not the CHANGE_ME placeholder
+#   - not empty, not the CHANGE_ME placeholder (any upper/lower case)
 #   - not "ClueCon" (the FreeSWITCH default, any upper/lower case)
 #   - at least 16 characters
 #   - only these characters:  A-Z a-z 0-9 . _ - + = / @ % : , ~
@@ -33,7 +33,7 @@ esl_password_problem() {
     echo "FS_ESL_PASSWORD is empty. ${ESL_PASSWORD_HINT}"
     return 1
   fi
-  if [[ "${pw}" == *"CHANGE_ME"* ]]; then
+  if [[ "${lower}" == *"change_me"* ]]; then
     echo "FS_ESL_PASSWORD is still the placeholder. ${ESL_PASSWORD_HINT}"
     return 1
   fi
@@ -125,3 +125,53 @@ esl_set_password_in_conf() {
   rm -f "${tmp}"
   [[ "${found}" -eq 1 ]] || return 2
 }
+
+# esl_password_fingerprint VALUE
+# Like secret_fingerprint, but shows the sha256 prefix only for a value that
+# passes the password rules. A weak value (ClueCon, short, placeholder) has so
+# few possibilities that even a short hash would give it away, so only its
+# length is shown.
+esl_password_fingerprint() {
+  local v="${1-}"
+  if [[ -z "${v}" ]]; then
+    echo "empty"
+  elif esl_password_problem "${v}" >/dev/null; then
+    secret_fingerprint "${v}"
+  else
+    echo "${#v} chars, does not meet the password rules"
+  fi
+}
+
+# dotenv_value FILE NAME
+# Prints the value of NAME from a .env file, read the way docker compose
+# reads it, so the scripts see the same value the containers get:
+#   - first line "NAME=..." wins
+#   - a trailing CR is removed (file saved with Windows CRLF line endings)
+#   - " #comment" after the value is removed
+#   - ONE matching pair of outer quotes ("..." or '...') is removed
+# Any other quote stays in the value (and the ESL password rules then refuse
+# it), so the value written to FreeSWITCH is never silently different from
+# the value docker compose passes to the backends.
+dotenv_value() {
+  local file="${1}" name="${2}" v
+  v="$(grep -E "^${name}=" "${file}" 2>/dev/null | head -1 | cut -d= -f2- \
+        | sed -E 's/\r$//; s/[[:space:]]+#.*$//')" || true
+  if (( ${#v} >= 2 )); then
+    if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]] \
+       || [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+      v="${v:1:${#v}-2}"
+    fi
+  fi
+  printf '%s\n' "${v}"
+}
+
+# fs_cli_login_failed TEXT
+# Returns 0 if fs_cli output TEXT shows that fs_cli reached FreeSWITCH but its
+# password was refused ("Error Connecting [Authentication Failed]"). fs_cli
+# uses its own password (default ClueCon) from /etc/fs_cli.conf or
+# ~/.fs_cli_conf, not the .env file.
+fs_cli_login_failed() {
+  printf '%s' "${1-}" | grep -qiE 'auth(entication)?[ _-]*fail|-ERR invalid'
+}
+
+FS_CLI_LOGIN_HINT="fs_cli could not log in to FreeSWITCH (so FreeSWITCH is probably running). fs_cli has its own copy of the ESL password: 'password => ...' under [default] in /etc/fs_cli.conf (or ~/.fs_cli_conf of the user running fs_cli; with sudo that is root). It must match the password FreeSWITCH is using now."

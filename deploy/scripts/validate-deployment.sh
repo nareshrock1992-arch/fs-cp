@@ -31,12 +31,10 @@ cd "${DEPLOY_DIR}"
 # shellcheck source=lib/esl-password.sh
 source "${SCRIPT_DIR}/lib/esl-password.sh"
 
+# Read a value from .env the way docker compose does (trailing CR, " #comment"
+# and one pair of outer quotes removed; see dotenv_value in lib/esl-password.sh).
 parse_var() {
-  grep -E "^${1}=" "${ENV_FILE}" \
-    | head -1 \
-    | cut -d= -f2- \
-    | sed -E 's/[[:space:]]+#.*$//' \
-    | tr -d '"'"'"
+  dotenv_value "${ENV_FILE}" "${1}"
 }
 
 SERVER_NAME=$(parse_var SERVER_NAME)
@@ -121,9 +119,10 @@ if [[ -f "${ESL_CONF}" ]]; then
     fi
   else
     fail "event_socket.conf.xml password does NOT match .env FS_ESL_PASSWORD"
-    # Never print the passwords — only length + short sha256 prefix to compare.
-    info "XML has:  ($(secret_fingerprint "${CONF_PASS}"))"
-    info ".env has: ($(secret_fingerprint "${FS_ESL_PASSWORD}"))"
+    # Never print the passwords — only the length, plus a short sha256 prefix
+    # for a value that meets the rules (a weak value would be easy to guess).
+    info "XML has:  ($(esl_password_fingerprint "${CONF_PASS}"))"
+    info ".env has: ($(esl_password_fingerprint "${FS_ESL_PASSWORD}"))"
     info "Fix: sudo bash scripts/prepare-freeswitch.sh"
   fi
 else
@@ -132,10 +131,16 @@ fi
 
 # Live ESL authentication test
 if command -v fs_cli &>/dev/null; then
-  FS_AUTH=$(fs_cli -x "status" 2>/dev/null | head -1 || echo "auth_failed")
+  FS_AUTH_ALL=$(fs_cli -x "status" 2>&1 || true)
+  FS_AUTH=$(printf '%s\n' "${FS_AUTH_ALL}" | head -1)
+  [[ -n "${FS_AUTH}" ]] || FS_AUTH="auth_failed"
   if echo "${FS_AUTH}" | grep -q "UP"; then
     pass "FreeSWITCH ESL authentication: SUCCESS (fs_cli connected)"
     info "Status: ${FS_AUTH}"
+  elif fs_cli_login_failed "${FS_AUTH_ALL}"; then
+    fail "fs_cli could not log in to FreeSWITCH (FreeSWITCH is probably running)"
+    info "fs_cli has its own copy of the ESL password: set FS_ESL_PASSWORD as 'password => ...'"
+    info "under [default] in /etc/fs_cli.conf (or ~/.fs_cli_conf), then run this check again."
   else
     fail "FreeSWITCH ESL authentication FAILED — password mismatch or FS not running"
     info "Output: ${FS_AUTH}"

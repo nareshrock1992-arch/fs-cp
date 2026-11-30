@@ -126,9 +126,30 @@ Services affected by each variable:
 
 ### Change FreeSWITCH ESL password
 
-1. Update `FS_ESL_PASSWORD` in `.env`
+1. Make a new password: `openssl rand -hex 24` (16+ characters; letters, digits
+   and `. _ - + = / @ % : , ~` only). Put it in `.env` as `FS_ESL_PASSWORD=...`
 2. Run: `sudo bash deploy/scripts/prepare-freeswitch.sh`
-3. Restart backends: `docker compose restart cc-backend enrs-backend`
+   It writes the password into `event_socket.conf.xml` and reloads the ESL
+   module. The reload briefly disconnects the backends (they reconnect); it
+   does not drop calls.
+3. Update fs_cli's own copy of the password. fs_cli does not read `.env`; it
+   uses `ClueCon` unless `/etc/fs_cli.conf` (or `~/.fs_cli_conf` of the user
+   running it — with `sudo` that is root) says otherwise:
+
+   ```ini
+   [default]
+   password => (the new FS_ESL_PASSWORD)
+   ```
+
+   Make the file readable by root only: `sudo chmod 600 /etc/fs_cli.conf`.
+   Do not put the password on the command line (`fs_cli -p ...`): other users
+   can see it in the process list.
+   - If step 2 said "fs_cli could not log in", nothing was reloaded:
+     FreeSWITCH still uses the old password. Put the **old** one in the file,
+     run step 2 again, then put the **new** one in.
+   - Check: `sudo fs_cli -x "status"` shows `UP`.
+4. Restart backends: `docker compose restart cc-backend enrs-backend`
+5. Check: `bash deploy/scripts/validate-deployment.sh` (section 2, ESL password)
 
 ### Change INTERNAL_API_KEY
 

@@ -251,31 +251,67 @@ docker compose exec enrs-backend sh -c \
   "nc -z host.docker.internal 8021 && echo REACHABLE || echo BLOCKED"
 ```
 
-**FreeSWITCH is listening but containers can't reach it:**
+#### ESL from Docker: FreeSWITCH is listening but containers can't reach it
 
-ESL is bound to `127.0.0.1` — Docker containers cannot reach this via `host.docker.internal`.
+ESL is bound to `127.0.0.1`. That is right when the backends run on the same
+server (pm2), but Docker containers cannot reach `127.0.0.1` on the host via
+`host.docker.internal`.
 
-Fix: change `listen-ip` to `0.0.0.0` in `event_socket.conf.xml`, then restrict with ACL:
+Fix: let FreeSWITCH listen on all addresses, and allow only this server and
+the Docker network with **one** access list.
 
-```xml
-<param name="listen-ip" value="0.0.0.0"/>
-<param name="apply-inbound-acl" value="loopback.auto"/>
-```
+1. Check the Docker network range. It is set in `deploy/docker-compose.yml`
+   under `networks: omni-net:` (`subnet: 172.30.0.0/24`). Use the same value
+   below; if you changed it there, change it here too.
 
-After editing, restart FreeSWITCH: `systemctl restart freeswitch`
+2. In `autoload_configs/acl.conf.xml`, inside `<network-lists>`, add one list
+   that refuses everyone except this server and the Docker network:
 
-Also add a firewall rule to allow the Docker bridge:
+   ```xml
+   <list name="esl_clients" default="deny">
+     <node type="allow" cidr="127.0.0.0/8"/>
+     <node type="allow" cidr="::1/128"/>
+     <node type="allow" cidr="172.30.0.0/24"/>
+   </list>
+   ```
 
-```bash
-ufw allow from 172.30.0.0/24 to any port 8021
-```
+3. In `autoload_configs/event_socket.conf.xml`:
 
-Then block port 8021 for everyone else (ufw uses the first rule that matches,
-so add this after the allow rule):
+   ```xml
+   <param name="listen-ip" value="0.0.0.0"/>
+   <param name="apply-inbound-acl" value="esl_clients"/>
+   ```
 
-```bash
-ufw deny 8021/tcp
-```
+   Keep exactly **one** `apply-inbound-acl` line. If there are several,
+   a client must be allowed by **all** of them — for example `loopback.auto`
+   plus `esl_clients` refuses the Docker network, and the backends get
+   "Access Denied". Remove or comment out the others.
+
+   Do not use `listen-ip` `172.30.0.1` (the Docker network address): it only
+   exists while Docker is running, so FreeSWITCH could fail to open the port.
+
+4. Apply the change. A FreeSWITCH restart **drops every live call**, so do not
+   restart; plan a quiet time (maintenance window) and reload instead:
+
+   ```bash
+   fs_cli -x "reloadxml"
+   fs_cli -x "reloadacl"
+   fs_cli -x "reload mod_event_socket"
+   ```
+
+   This briefly disconnects the connected ESL clients (the backends reconnect
+   on their own) but does not drop calls.
+
+5. Firewall: allow the Docker network to port 8021, then block everyone else
+   (ufw uses the first rule that matches, so add the allow rule first):
+
+   ```bash
+   ufw allow from 172.30.0.0/24 to any port 8021
+   ufw deny 8021/tcp
+   ```
+
+6. Check from a container again (the `nc` test above) and look for
+   "Access Denied" in `docker compose logs enrs-backend`.
 
 Never open 8021 to the LAN or internet, and never use the default password
 `ClueCon` — `prepare-freeswitch.sh` refuses it.
@@ -303,6 +339,10 @@ If you see auth failures, `FS_ESL_PASSWORD` in `.env` does not match FreeSWITCH.
 sudo bash deploy/scripts/prepare-freeswitch.sh
 docker compose restart cc-backend enrs-backend
 ```
+
+If `fs_cli` itself says "Authentication Failed", FreeSWITCH is running but
+fs_cli still sends an old password (fs_cli does not read `.env`). See
+`OPERATIONS.md` → "Change FreeSWITCH ESL password", step 3.
 
 ### Lua scripts not calling backend
 
