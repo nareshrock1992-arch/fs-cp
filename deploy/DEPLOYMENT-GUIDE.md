@@ -144,7 +144,7 @@ openssl rand -hex 32       # for JWT secrets and API keys
 | `CC_DB_PASSWORD` | Strong random password |
 | `ENRS_DB_PASSWORD` | Strong random password (cannot be "changeme") |
 | `REDIS_PASSWORD` | Strong random password |
-| `FS_ESL_PASSWORD` | Your FreeSWITCH ESL password (default is "ClueCon" — change it) |
+| `FS_ESL_PASSWORD` | At least 16 characters — generate with `openssl rand -hex 24`. "ClueCon" (the FreeSWITCH default) is refused |
 | `CC_JWT_SECRET` | 64-character random hex (`openssl rand -hex 32`) |
 | `JWT_ACCESS_SECRET` | 64-character random hex |
 | `JWT_REFRESH_SECRET` | 64-character random hex (different from ACCESS) |

@@ -43,6 +43,9 @@ ENV_FILE="${DEPLOY_DIR}/.env"
 
 [[ -f "${ENV_FILE}" ]] || die "${ENV_FILE} not found."
 
+# shellcheck source=lib/esl-password.sh
+source "${SCRIPT_DIR}/lib/esl-password.sh"
+
 parse_var() {
   grep -E "^${1}=" "${ENV_FILE}" \
     | head -1 \
@@ -66,8 +69,11 @@ step "Validating .env"
 [[ -n "${INTERNAL_API_KEY}" ]] || die "INTERNAL_API_KEY is not set in ${ENV_FILE}"
 [[ -n "${ENRS_API_URL}" ]]    || die "ENRS_API_URL is not set in ${ENV_FILE}"
 
-[[ "${FS_ESL_PASSWORD}" != *"CHANGE_ME"* ]] \
-  || die "FS_ESL_PASSWORD is still a placeholder. Set a real password in ${ENV_FILE}."
+# ESL password: no placeholder, not ClueCon, 16+ characters, safe characters
+# only (rules in lib/esl-password.sh). Unsafe characters are refused, not escaped.
+if ! ESL_PROBLEM="$(esl_password_problem "${FS_ESL_PASSWORD}")"; then
+  die "${ESL_PROBLEM}\n       Put it in ${ENV_FILE} as FS_ESL_PASSWORD=..., then run this script again."
+fi
 [[ "${INTERNAL_API_KEY}" != "REPLACE_WITH_RANDOM_HEX_32" ]] \
   || die "INTERNAL_API_KEY is still a placeholder.\n       Generate: openssl rand -hex 32"
 [[ -d "${FS_CONF_DIR}" ]] \
@@ -89,30 +95,19 @@ AUTOLOAD_DIR="$(dirname "${ESL_CONF}")"
 if [[ ! -f "${ESL_CONF}" ]]; then
   warn "${ESL_CONF} not found — creating minimal config"
   mkdir -p "${AUTOLOAD_DIR}"
-  cat > "${ESL_CONF}" <<XMLEOF
-<configuration name="event_socket.conf" description="Socket Client">
-  <settings>
-    <param name="nat-map" value="false"/>
-    <param name="listen-ip" value="127.0.0.1"/>
-    <param name="listen-port" value="8021"/>
-    <param name="password" value="${FS_ESL_PASSWORD}"/>
-    <param name="apply-inbound-acl" value="loopback.auto"/>
-  </settings>
-</configuration>
-XMLEOF
+  esl_render_minimal_conf "${FS_ESL_PASSWORD}" > "${ESL_CONF}"
   success "Created: ${ESL_CONF}"
 else
   BACKUP="${ESL_CONF}.bak.$(date +%Y%m%d%H%M%S)"
   cp "${ESL_CONF}" "${BACKUP}"
   info "Backup: ${BACKUP}"
 
-  if grep -q 'name="password"' "${ESL_CONF}"; then
-    sed -i 's|name="password" value="[^"]*"|name="password" value="'"${FS_ESL_PASSWORD}"'"|g' "${ESL_CONF}"
+  if esl_set_password_in_conf "${ESL_CONF}" "${FS_ESL_PASSWORD}"; then
     success "Updated ESL password in ${ESL_CONF}"
   else
     warn "Could not find <param name=\"password\"> — edit manually:"
     warn "  ${ESL_CONF}"
-    warn "  Set: <param name=\"password\" value=\"${FS_ESL_PASSWORD}\"/>"
+    warn "  Add <param name=\"password\" value=\"...\"/> with the FS_ESL_PASSWORD value from ${ENV_FILE}"
   fi
 fi
 

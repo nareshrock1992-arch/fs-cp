@@ -270,6 +270,16 @@ Also add a firewall rule to allow the Docker bridge:
 ufw allow from 172.30.0.0/24 to any port 8021
 ```
 
+Then block port 8021 for everyone else (ufw uses the first rule that matches,
+so add this after the allow rule):
+
+```bash
+ufw deny 8021/tcp
+```
+
+Never open 8021 to the LAN or internet, and never use the default password
+`ClueCon` — `prepare-freeswitch.sh` refuses it.
+
 **`host.docker.internal` not resolving:**
 
 On Docker Engine < 20 or without Docker Desktop, `host.docker.internal` may not be set. Use the gateway IP instead:

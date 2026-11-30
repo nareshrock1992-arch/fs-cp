@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# lib/esl-password.sh
+# Shared helpers for the FreeSWITCH ESL password (FS_ESL_PASSWORD).
+# Sourced by prepare-freeswitch.sh, validate-deployment.sh and the self-test
+# deploy/scripts/tests/esl-password-check.test.sh. No root, no FreeSWITCH,
+# no network needed.
+#
+# Rules for FS_ESL_PASSWORD:
+#   - not empty, not the CHANGE_ME placeholder
+#   - not "ClueCon" (the FreeSWITCH default, any upper/lower case)
+#   - at least 16 characters
+#   - only these characters:  A-Z a-z 0-9 . _ - + = / @ % : , ~
+#     Anything else (space, quotes, # & | < > $ backslash ...) can break .env
+#     parsing, docker compose, the XML file or the ESL "auth" line, so it is
+#     REFUSED with a clear message (not escaped).
+# Generate a good one with:  openssl rand -hex 24
+#
+# These helpers never print the password itself.
+
+ESL_PASSWORD_MIN_LEN=16
+ESL_PASSWORD_HINT="Generate one with: openssl rand -hex 24"
+ESL_PASSWORD_ALLOWED_RE='^[A-Za-z0-9._+=/@%:,~-]+$'
+
+# esl_password_problem PASSWORD
+# Prints a plain reason and returns 1 if the password must be refused.
+# Prints nothing and returns 0 if the password is acceptable.
+esl_password_problem() {
+  local pw="${1-}"
+  local lower
+  lower="$(printf '%s' "${pw}" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ -z "${pw}" ]]; then
+    echo "FS_ESL_PASSWORD is empty. ${ESL_PASSWORD_HINT}"
+    return 1
+  fi
+  if [[ "${pw}" == *"CHANGE_ME"* ]]; then
+    echo "FS_ESL_PASSWORD is still the placeholder. ${ESL_PASSWORD_HINT}"
+    return 1
+  fi
+  if [[ "${lower}" == "cluecon" ]]; then
+    echo "FS_ESL_PASSWORD is the FreeSWITCH default (ClueCon), which everyone knows. ${ESL_PASSWORD_HINT}"
+    return 1
+  fi
+  if (( ${#pw} < ESL_PASSWORD_MIN_LEN )); then
+    echo "FS_ESL_PASSWORD is too short (${#pw} characters, need at least ${ESL_PASSWORD_MIN_LEN}). ${ESL_PASSWORD_HINT}"
+    return 1
+  fi
+  if [[ ! "${pw}" =~ ${ESL_PASSWORD_ALLOWED_RE} ]]; then
+    echo "FS_ESL_PASSWORD has a character that is not allowed. Use only letters, digits and . _ - + = / @ % : , ~ (spaces, quotes, # & | < > \$ and backslash break the config files). ${ESL_PASSWORD_HINT}"
+    return 1
+  fi
+  return 0
+}
+
+# secret_fingerprint VALUE
+# Safe description of a secret: its length and the first 8 hex characters of
+# its sha256. Admins can compare two values without showing them:
+#   printf '%s' 'the-value' | sha256sum | cut -c1-8
+secret_fingerprint() {
+  local v="${1-}" sum=""
+  if [[ -z "${v}" ]]; then
+    echo "empty"
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum="$(printf '%s' "${v}" | sha256sum | cut -c1-8)"
+  elif command -v openssl >/dev/null 2>&1; then
+    sum="$(printf '%s' "${v}" | openssl dgst -sha256 -r | cut -c1-8)"
+  fi
+  if [[ -n "${sum}" ]]; then
+    echo "${#v} chars, sha256 ${sum}"
+  else
+    echo "${#v} chars"
+  fi
+}
+
+# esl_conf_password FILE
+# Prints the password value from the first <param name="password" value="..."/>.
+esl_conf_password() {
+  grep 'name="password"' "${1}" 2>/dev/null | head -1 | tr -d '\r' \
+    | sed -E 's/.*value="([^"]*)".*/\1/' || true
+}
+
+# esl_render_minimal_conf PASSWORD
+# Prints a minimal, safe event_socket.conf.xml (loopback only).
+esl_render_minimal_conf() {
+  cat <<XMLEOF
+<configuration name="event_socket.conf" description="Socket Client">
+  <settings>
+    <param name="nat-map" value="false"/>
+    <param name="listen-ip" value="127.0.0.1"/>
+    <param name="listen-port" value="8021"/>
+    <param name="password" value="${1}"/>
+    <param name="apply-inbound-acl" value="loopback.auto"/>
+  </settings>
+</configuration>
+XMLEOF
+}
+
+# esl_set_password_in_conf FILE PASSWORD
+# Sets the value of every <param name="password" value="..."> line in FILE
+# (same lines the old sed changed). Pure bash string handling, no sed/regex,
+# so no character in the password is treated as a command. Keeps the file's
+# owner and mode (rewrites the content in place).
+# Returns 2 if the file has no password param (nothing changed).
+esl_set_password_in_conf() {
+  local file="${1}" pw="${2}" tmp line pre rest mid after post found=0
+  grep -q 'name="password"' "${file}" || return 2
+  tmp="$(mktemp "${file}.tmp.XXXXXX")"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" == *'name="password"'*'value="'* ]]; then
+      pre="${line%%'name="password"'*}"
+      rest="${line#*'name="password"'}"
+      mid="${rest%%'value="'*}"
+      after="${rest#*'value="'}"
+      post="${after#*'"'}"
+      line="${pre}"'name="password"'"${mid}"'value="'"${pw}"'"'"${post}"
+      found=1
+    fi
+    printf '%s\n' "${line}"
+  done < "${file}" > "${tmp}"
+  if [[ "${found}" -eq 1 ]]; then
+    cat "${tmp}" > "${file}"
+  fi
+  rm -f "${tmp}"
+  [[ "${found}" -eq 1 ]] || return 2
+}

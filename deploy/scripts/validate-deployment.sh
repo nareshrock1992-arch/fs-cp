@@ -28,6 +28,9 @@ cd "${DEPLOY_DIR}"
 
 [[ -f "${ENV_FILE}" ]] || { echo "ERROR: ${ENV_FILE} not found"; exit 1; }
 
+# shellcheck source=lib/esl-password.sh
+source "${SCRIPT_DIR}/lib/esl-password.sh"
+
 parse_var() {
   grep -E "^${1}=" "${ENV_FILE}" \
     | head -1 \
@@ -79,8 +82,15 @@ for VAR in "${PARSE_VARS[@]}"; do
     fail "parse_var ${VAR}: empty (missing from .env)"
     PARSE_FAIL=1
   elif [[ "$VAL" == *"#"* ]]; then
-    fail "parse_var ${VAR}: contains # artifact: [${VAL}]"
+    if [[ "$VAR" =~ (PASSWORD|SECRET|KEY) ]]; then
+      fail "parse_var ${VAR}: contains # artifact (value hidden, ${#VAL} chars)"
+    else
+      fail "parse_var ${VAR}: contains # artifact: [${VAL}]"
+    fi
     PARSE_FAIL=1
+  elif [[ "$VAR" =~ (PASSWORD|SECRET|KEY) ]]; then
+    # Secrets: never print the value.
+    pass "parse_var ${VAR}: (set, ${#VAL} chars)"
   else
     pass "parse_var ${VAR}: [${VAL}]"
   fi
@@ -92,9 +102,17 @@ done
 # ---------------------------------------------------------------------------
 step "2. FreeSWITCH ESL Password"
 
+# Password rules: not the placeholder, not ClueCon, 16+ chars, safe characters.
+if ESL_PROBLEM="$(esl_password_problem "${FS_ESL_PASSWORD}")"; then
+  pass "FS_ESL_PASSWORD meets the password rules (not default, 16+ chars, safe characters)"
+else
+  fail "${ESL_PROBLEM}"
+  info "Then: sudo bash scripts/prepare-freeswitch.sh"
+fi
+
 ESL_CONF="${FS_CONF_DIR}/autoload_configs/event_socket.conf.xml"
 if [[ -f "${ESL_CONF}" ]]; then
-  CONF_PASS=$(grep 'name="password"' "${ESL_CONF}" | grep -oP 'value="\K[^"]+' || echo "")
+  CONF_PASS="$(esl_conf_password "${ESL_CONF}")"
   if [[ "${CONF_PASS}" == "${FS_ESL_PASSWORD}" ]]; then
     pass "event_socket.conf.xml password matches .env FS_ESL_PASSWORD"
     info "Password length: ${#CONF_PASS} chars"
@@ -103,8 +121,9 @@ if [[ -f "${ESL_CONF}" ]]; then
     fi
   else
     fail "event_socket.conf.xml password does NOT match .env FS_ESL_PASSWORD"
-    info "XML has:  [${CONF_PASS}]"
-    info ".env has: [${FS_ESL_PASSWORD}]"
+    # Never print the passwords — only length + short sha256 prefix to compare.
+    info "XML has:  ($(secret_fingerprint "${CONF_PASS}"))"
+    info ".env has: ($(secret_fingerprint "${FS_ESL_PASSWORD}"))"
     info "Fix: sudo bash scripts/prepare-freeswitch.sh"
   fi
 else

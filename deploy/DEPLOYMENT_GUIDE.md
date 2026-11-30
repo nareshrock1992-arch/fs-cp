@@ -93,7 +93,7 @@ openssl rand -base64 24
 | `CC_DB_PASSWORD` | `openssl rand -base64 24` |
 | `ENRS_DB_PASSWORD` | `openssl rand -base64 24` — replace `changeme` |
 | `REDIS_PASSWORD` | `openssl rand -base64 24` |
-| `FS_ESL_PASSWORD` | Must match `event_socket.conf.xml` — change from `ClueCon` |
+| `FS_ESL_PASSWORD` | `openssl rand -hex 24` — at least 16 characters; `ClueCon` (FreeSWITCH default) is refused. `prepare-freeswitch.sh` writes it into `event_socket.conf.xml` |
 | `CC_JWT_SECRET` | `openssl rand -hex 32` — replace `CHANGE-IN-PRODUCTION` |
 | `JWT_ACCESS_SECRET` | `openssl rand -hex 32` |
 | `JWT_REFRESH_SECRET` | `openssl rand -hex 32` — must differ from `JWT_ACCESS_SECRET` |
