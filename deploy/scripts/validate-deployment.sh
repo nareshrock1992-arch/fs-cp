@@ -31,11 +31,23 @@ cd "${DEPLOY_DIR}"
 # shellcheck source=lib/esl-password.sh
 source "${SCRIPT_DIR}/lib/esl-password.sh"
 
-# Read a value from .env the way docker compose does (trailing CR, " #comment"
-# and one pair of outer quotes removed; see dotenv_value in lib/esl-password.sh).
+# Read a value from .env the way docker compose does (last line wins, trailing
+# CR, " #comment" and one pair of outer quotes removed; see dotenv_value in
+# lib/esl-password.sh). A name set twice is a FAIL in section 1.
 parse_var() {
   dotenv_value "${ENV_FILE}" "${1}"
 }
+
+# Remember (before it is overwritten below) whether FS_ESL_PASSWORD is set in
+# the shell that runs this check: docker compose would use that value instead
+# of the one in .env. Only "set or not" is kept, never the value.
+SHELL_ESL_PASSWORD_SET="${FS_ESL_PASSWORD+yes}"
+
+# Every name this script reads from .env (checked for duplicate lines below).
+ENV_NAMES_READ=(SERVER_NAME CC_BACKEND_PORT ENRS_BACKEND_PORT REDIS_PASSWORD \
+                FS_ESL_PORT FS_ESL_PASSWORD FS_CONF_DIR FS_SCRIPT_DIR \
+                FS_RECORDING_DIR POSTGRES_ADMIN_USER CC_DB_NAME ENRS_DB_NAME \
+                CC_ADMIN_PASSWORD CC_API_BASE ENRS_API_BASE)
 
 SERVER_NAME=$(parse_var SERVER_NAME)
 CC_BACKEND_PORT=$(parse_var CC_BACKEND_PORT)
@@ -94,6 +106,21 @@ for VAR in "${PARSE_VARS[@]}"; do
   fi
 done
 [[ $PARSE_FAIL -eq 0 ]] && info "All .env values parsed cleanly — no comment artifacts"
+
+# Each name only once: docker compose silently uses the LAST line.
+if DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" "${ENV_NAMES_READ[@]}")"; then
+  pass "No name is set twice in .env"
+else
+  while IFS= read -r DUP_LINE; do
+    [[ -n "${DUP_LINE}" ]] && fail "${DUP_LINE}"
+  done <<< "${DUP_PROBLEM}"
+fi
+
+# A FS_ESL_PASSWORD in the shell environment wins over .env in docker compose.
+if [[ -n "${SHELL_ESL_PASSWORD_SET}" ]]; then
+  warn "FS_ESL_PASSWORD is set in your shell environment — docker compose will use that value instead of the one in .env"
+  info "Run: unset FS_ESL_PASSWORD   then: docker compose up -d --no-deps cc-backend enrs-backend"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. FREESWITCH ESL PASSWORD — verify event_socket.conf.xml and auth

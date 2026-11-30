@@ -337,12 +337,16 @@ If you see auth failures, `FS_ESL_PASSWORD` in `.env` does not match FreeSWITCH.
 
 ```bash
 sudo bash deploy/scripts/prepare-freeswitch.sh
-docker compose restart cc-backend enrs-backend
+unset FS_ESL_PASSWORD   # a value in your shell would win over .env
+docker compose up -d --no-deps cc-backend enrs-backend
 ```
 
-If `fs_cli` itself says "Authentication Failed", FreeSWITCH is running but
-fs_cli still sends an old password (fs_cli does not read `.env`). See
-`OPERATIONS.md` → "Change FreeSWITCH ESL password", step 3.
+`docker compose restart` does not re-read `.env`; `up -d` recreates the
+containers with the new value.
+
+If `fs_cli` itself says `Error Connecting [Authentication Error]`, FreeSWITCH
+is running but fs_cli still sends an old password (fs_cli does not read `.env`).
+See `OPERATIONS.md` → "Change FreeSWITCH ESL password", step 3.
 
 ### Lua scripts not calling backend
 

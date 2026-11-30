@@ -145,17 +145,21 @@ esl_password_fingerprint() {
 # dotenv_value FILE NAME
 # Prints the value of NAME from a .env file, read the way docker compose
 # reads it, so the scripts see the same value the containers get:
-#   - first line "NAME=..." wins
+#   - the LAST line "NAME=..." wins (like docker compose). The scripts refuse
+#     a .env that sets the same name twice (see dotenv_duplicate_problem), so
+#     in practice there is only one line.
 #   - a trailing CR is removed (file saved with Windows CRLF line endings)
-#   - " #comment" after the value is removed
+#   - " #comment" (space(s) then #) after the value is removed. A TAB before
+#     # is NOT a comment for docker compose either: the TAB and # stay in the
+#     value (and the password rules then refuse it).
 #   - ONE matching pair of outer quotes ("..." or '...') is removed
 # Any other quote stays in the value (and the ESL password rules then refuse
 # it), so the value written to FreeSWITCH is never silently different from
 # the value docker compose passes to the backends.
 dotenv_value() {
   local file="${1}" name="${2}" v
-  v="$(grep -E "^${name}=" "${file}" 2>/dev/null | head -1 | cut -d= -f2- \
-        | sed -E 's/\r$//; s/[[:space:]]+#.*$//')" || true
+  v="$(grep -E "^${name}=" "${file}" 2>/dev/null | tail -n 1 | cut -d= -f2- \
+        | sed -E 's/\r$//; s/ +#.*$//')" || true
   if (( ${#v} >= 2 )); then
     if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]] \
        || [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
@@ -165,13 +169,47 @@ dotenv_value() {
   printf '%s\n' "${v}"
 }
 
+# dotenv_duplicate_problem FILE NAME...
+# For every NAME that has more than one "NAME=" line in FILE, prints
+#   "NAME is set N times in .env — keep one line"
+# and returns 1. Prints nothing and returns 0 if every NAME appears at most
+# once. (docker compose silently uses the last line; one line removes any
+# doubt about which value the containers and FreeSWITCH get.)
+dotenv_duplicate_problem() {
+  local file="${1}" name n rc=0
+  shift
+  for name in "$@"; do
+    n="$(grep -cE "^${name}=" "${file}" 2>/dev/null)" || true
+    if (( ${n:-0} > 1 )); then
+      echo "${name} is set ${n} times in $(basename "${file}") — keep one line"
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+# vars_xml_value_problem NAME VALUE [HINT]
+# Values written into FreeSWITCH vars.xml (an XML attribute) must not contain
+# " ' < > & or whitespace. Prints a plain reason (never the value) and returns
+# 1 if VALUE has one of them; prints nothing and returns 0 otherwise.
+vars_xml_value_problem() {
+  local name="${1}" value="${2-}" hint="${3-}" bad_re="[\"'<>&[:space:]]"
+  if [[ "${value}" =~ ${bad_re} ]]; then
+    echo "${name} has a character that is not allowed in FreeSWITCH vars.xml (quotes \" ', < > &, spaces or tabs).${hint:+ ${hint}}"
+    return 1
+  fi
+  return 0
+}
+
 # fs_cli_login_failed TEXT
 # Returns 0 if fs_cli output TEXT shows that fs_cli reached FreeSWITCH but its
-# password was refused ("Error Connecting [Authentication Failed]"). fs_cli
-# uses its own password (default ClueCon) from /etc/fs_cli.conf or
-# ~/.fs_cli_conf, not the .env file.
+# password was refused. fs_cli 1.10 prints
+#   [ERROR] fs_cli.c:1699 main() Error Connecting [Authentication Error]
+# (the text comes from libs/esl/src/esl.c). fs_cli uses its own password
+# (default ClueCon) from /etc/fs_cli.conf or ~/.fs_cli_conf, not the .env file.
 fs_cli_login_failed() {
-  printf '%s' "${1-}" | grep -qiE 'auth(entication)?[ _-]*fail|-ERR invalid'
+  printf '%s' "${1-}" \
+    | grep -qiE 'Error Connecting \[Authentication Error\]|auth(entication)?[ _-]*(fail|error)|-ERR invalid'
 }
 
 FS_CLI_LOGIN_HINT="fs_cli could not log in to FreeSWITCH (so FreeSWITCH is probably running). fs_cli has its own copy of the ESL password: 'password => ...' under [default] in /etc/fs_cli.conf (or ~/.fs_cli_conf of the user running fs_cli; with sudo that is root). It must match the password FreeSWITCH is using now."

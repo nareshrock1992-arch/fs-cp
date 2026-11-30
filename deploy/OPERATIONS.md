@@ -57,12 +57,15 @@ docker compose stop
 # Restart all
 docker compose down && docker compose up -d
 
-# Restart one service (e.g. after config change)
+# Restart one service (does NOT re-read .env)
 docker compose restart nginx
 docker compose restart enrs-backend
 
 # Restart without downtime (for stateless services)
 docker compose up -d --no-deps --force-recreate cc-frontend
+
+# After changing .env: recreate the service so it gets the new values
+docker compose up -d --no-deps enrs-backend
 ```
 
 ---
@@ -98,9 +101,9 @@ nano deploy/.env
 # Set: SIP_DOMAIN=omni.company.com
 ```
 
-Copy new certificate to `deploy/ssl/`, then:
+Copy new certificate to `deploy/ssl/`, then (`up -d` re-reads `.env`; `restart` does not):
 ```bash
-docker compose restart nginx
+docker compose up -d --no-deps nginx
 ```
 
 No other containers need restarting — only nginx reads `SERVER_NAME` at runtime.
@@ -148,14 +151,18 @@ Services affected by each variable:
      FreeSWITCH still uses the old password. Put the **old** one in the file,
      run step 2 again, then put the **new** one in.
    - Check: `sudo fs_cli -x "status"` shows `UP`.
-4. Restart backends: `docker compose restart cc-backend enrs-backend`
+4. Load the new password into the backends. First `unset FS_ESL_PASSWORD` in
+   your shell before docker compose (a value in the shell wins over `.env`), then:
+   `docker compose up -d --no-deps cc-backend enrs-backend`
+   (`docker compose restart` does NOT re-read `.env`: the containers would
+   keep the old password.)
 5. Check: `bash deploy/scripts/validate-deployment.sh` (section 2, ESL password)
 
 ### Change INTERNAL_API_KEY
 
 1. Update `INTERNAL_API_KEY` in `.env`
 2. Run: `sudo bash deploy/scripts/prepare-freeswitch.sh` (updates vars.xml)
-3. Restart: `docker compose restart enrs-backend`
+3. Load the new value: `docker compose up -d --no-deps enrs-backend` (`restart` does not re-read `.env`)
 4. Reload FreeSWITCH: `fs_cli -x "reloadxml"`
 
 ---

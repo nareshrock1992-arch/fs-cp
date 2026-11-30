@@ -46,8 +46,9 @@ ENV_FILE="${DEPLOY_DIR}/.env"
 # shellcheck source=lib/esl-password.sh
 source "${SCRIPT_DIR}/lib/esl-password.sh"
 
-# Read a value from .env the way docker compose does (trailing CR, " #comment"
-# and one pair of outer quotes removed; see dotenv_value in lib/esl-password.sh).
+# Read a value from .env the way docker compose does (last line wins, trailing CR,
+# " #comment" and one pair of outer quotes removed; see dotenv_value in
+# lib/esl-password.sh). A name set twice is refused below.
 parse_var() {
   dotenv_value "${ENV_FILE}" "${1}"
 }
@@ -62,6 +63,12 @@ ENRS_API_URL=$(parse_var ENRS_API_URL)
 # ---------------------------------------------------------------------------
 step "Validating .env"
 
+# Each name only once: docker compose silently uses the LAST line, so two lines
+# could mean FreeSWITCH and the backends get different values.
+if ! DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" FS_CONF_DIR FS_ESL_PASSWORD INTERNAL_API_KEY ENRS_API_URL)"; then
+  die "${DUP_PROBLEM}\n       Remove the extra lines from ${ENV_FILE}, then run this script again."
+fi
+
 [[ -n "${FS_CONF_DIR}" ]]     || die "FS_CONF_DIR is not set in ${ENV_FILE}"
 [[ -n "${FS_ESL_PASSWORD}" ]] || die "FS_ESL_PASSWORD is not set in ${ENV_FILE}"
 [[ -n "${INTERNAL_API_KEY}" ]] || die "INTERNAL_API_KEY is not set in ${ENV_FILE}"
@@ -74,6 +81,14 @@ if ! ESL_PROBLEM="$(esl_password_problem "${FS_ESL_PASSWORD}")"; then
 fi
 [[ "${INTERNAL_API_KEY}" != "REPLACE_WITH_RANDOM_HEX_32" ]] \
   || die "INTERNAL_API_KEY is still a placeholder.\n       Generate: openssl rand -hex 32"
+# INTERNAL_API_KEY and ENRS_API_URL go into vars.xml as XML attributes: refuse
+# quotes, < > & and whitespace (plain message, the value is never printed).
+if ! VARS_PROBLEM="$(vars_xml_value_problem INTERNAL_API_KEY "${INTERNAL_API_KEY}" "Generate one with: openssl rand -hex 32")"; then
+  die "${VARS_PROBLEM}\n       Fix it in ${ENV_FILE}, then run this script again."
+fi
+if ! VARS_PROBLEM="$(vars_xml_value_problem ENRS_API_URL "${ENRS_API_URL}" "Use a plain URL such as http://127.0.0.1:4100")"; then
+  die "${VARS_PROBLEM}\n       Fix it in ${ENV_FILE}, then run this script again."
+fi
 [[ -d "${FS_CONF_DIR}" ]] \
   || die "FS_CONF_DIR does not exist: ${FS_CONF_DIR}\n       Run prepare-directories.sh first."
 

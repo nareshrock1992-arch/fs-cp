@@ -816,7 +816,7 @@ Your `.env` has wrong variable names. Verify `.env` contains:
 
 Fix `.env`, then restart:
 ```bash
-docker compose restart enrs-backend cc-backend
+docker compose up -d --no-deps enrs-backend cc-backend   # restart would keep the old .env values
 ```
 
 The seed script runs again on restart and creates the account if it does not exist.

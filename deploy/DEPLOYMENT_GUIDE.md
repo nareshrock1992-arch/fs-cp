@@ -425,7 +425,7 @@ cp /path/to/privkey.pem   deploy/ssl/
 chmod 644 deploy/ssl/fullchain.pem
 chmod 600 deploy/ssl/privkey.pem
 sed -i 's/^SERVER_NAME=.*/SERVER_NAME=omni.company.com/' deploy/.env
-docker compose restart nginx
+docker compose up -d --no-deps nginx   # restart would keep the old SERVER_NAME
 ```
 
 ---

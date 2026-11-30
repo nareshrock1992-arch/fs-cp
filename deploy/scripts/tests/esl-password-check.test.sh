@@ -149,16 +149,16 @@ check "  REDIS_PASSWORD not in output" 'no_secret_in "${sb}" "${REDIS_SECRET}"'
 conf_x() { echo "$1/fsconf/autoload_configs/event_socket.conf.xml"; }
 sha8() { printf '%s' "$1" | sha256sum | cut -c1-8; }
 CR="$(printf '\r')"
-# fs_cli stubs: a login failure looks like the real fs_cli message.
+# fs_cli stubs: a login failure prints the real fs_cli 1.10 text (fs_cli.c:1699).
 AUTHFAIL="${WORK}/stub-authfail"; mkdir -p "${AUTHFAIL}"
-printf '#!/usr/bin/env bash\necho "[ERROR] fs_cli.c:1679 main() Error Connecting [Authentication Failed]" >&2\nexit 255\n' > "${AUTHFAIL}/fs_cli"
+printf '#!/usr/bin/env bash\necho "[ERROR] fs_cli.c:1699 main() Error Connecting [Authentication Error]" >&2\nexit 255\n' > "${AUTHFAIL}/fs_cli"
 # status + reload work (old password), later calls fail (new password loaded)
 AFTERRELOAD="${WORK}/stub-afterreload"; mkdir -p "${AFTERRELOAD}"
 {
   echo '#!/usr/bin/env bash'
   echo 'case "$2" in'
   echo '  status|reloadxml|"reload mod_event_socket") echo "UP 0 years, 0 days"; exit 0 ;;'
-  echo '  *) echo "[ERROR] fs_cli.c:1679 main() Error Connecting [Authentication Failed]" >&2; exit 255 ;;'
+  echo '  *) echo "[ERROR] fs_cli.c:1699 main() Error Connecting [Authentication Error]" >&2; exit 255 ;;'
   echo 'esac'
 } > "${AFTERRELOAD}/fs_cli"
 chmod +x "${AUTHFAIL}/fs_cli" "${AFTERRELOAD}/fs_cli"
@@ -261,6 +261,86 @@ sb="$(new_sandbox "fc-val" "${GOOD}" "${GOOD}")"
 run_validate_with "${sb}" "${AUTHFAIL}"
 check "validate: fs_cli login failure reported as such" 'grep -q "FAIL.*fs_cli could not log in" "${sb}/out.txt" && ! grep -q "password mismatch or FS not running" "${sb}/out.txt"'
 check "  password not in output" 'no_secret_in "${sb}" "${GOOD}"'
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2 (review of 193216c): real fs_cli login-failure text (stubs above
+# print it), duplicate .env names, TAB before #, FS_ESL_PASSWORD in the shell,
+# unsafe characters in the vars.xml values.
+# ---------------------------------------------------------------------------
+TAB=$'\t'
+# set_env SANDBOX NAME RAW_VALUE — replace the NAME= line (value written as is)
+set_env() { grep -v "^$2=" "$1/deploy/.env" > "$1/env.tmp"; printf '%s=%s\n' "$2" "$3" >> "$1/env.tmp"; mv "$1/env.tmp" "$1/deploy/.env"; }
+VARS_ORIG="$(printf '<include>\n</include>')"
+vars_unchanged() { [[ "$(cat "$1/fsconf/vars.xml")" == "${VARS_ORIG}" ]]; }
+
+echo "== lib: fs_cli_login_failed knows the real fs_cli 1.10 text"
+# shellcheck source=../lib/esl-password.sh
+if ( source "${SRC_SCRIPTS}/lib/esl-password.sh"; fs_cli_login_failed "[ERROR] fs_cli.c:1699 main() Error Connecting [Authentication Error]" ); then
+  ok "real text 'Error Connecting [Authentication Error]' detected"; else bad "real text 'Error Connecting [Authentication Error]' detected"; fi
+if ( source "${SRC_SCRIPTS}/lib/esl-password.sh"; ! fs_cli_login_failed "[ERROR] fs_cli.c:1699 main() Error Connecting [Socket Connection Error]" ); then
+  ok "  a connection error is not a login failure"; else bad "  a connection error is not a login failure"; fi
+
+echo "== duplicate names in .env are refused"
+GOOD="$(rand_hex 24)"; OTHER="$(rand_hex 24)"
+sb="$(new_sandbox "dup-p" "${GOOD}")"; echo "FS_ESL_PASSWORD=${OTHER}" >> "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "prepare: FS_ESL_PASSWORD twice refused, conf + vars.xml unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}"'
+check "  says 'FS_ESL_PASSWORD is set 2 times in .env — keep one line'" 'grep -qF "FS_ESL_PASSWORD is set 2 times in .env — keep one line" "${sb}/out.txt"'
+check "  neither password in output" 'no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}"'
+sb="$(new_sandbox "dup-p2" "${GOOD}")"; echo "INTERNAL_API_KEY=$(rand_hex 32)" >> "${sb}/deploy/.env"; echo "ENRS_API_URL=http://127.0.0.1:4100" >> "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "prepare: INTERNAL_API_KEY + ENRS_API_URL twice refused, both named (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -qF "INTERNAL_API_KEY is set 2 times in .env" "${sb}/out.txt" && grep -qF "ENRS_API_URL is set 2 times in .env" "${sb}/out.txt"'
+sb="$(new_sandbox "dup-v" "${GOOD}" "${GOOD}")"; echo "FS_ESL_PASSWORD=${OTHER}" >> "${sb}/deploy/.env"; echo "REDIS_PASSWORD=$(rand_hex 20)" >> "${sb}/deploy/.env"
+run_validate "${sb}"
+check "validate: FAIL for each name set twice" 'grep -qF "FS_ESL_PASSWORD is set 2 times in .env — keep one line" "${sb}/out.txt" && grep -q "FAIL.*REDIS_PASSWORD is set 2 times" "${sb}/out.txt"'
+check "  passwords not in output" 'no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}"'
+sb="$(new_sandbox "dup-v0" "${GOOD}" "${GOOD}")"
+run_validate "${sb}"
+check "validate: single lines -> PASS 'No name is set twice'" 'grep -q "PASS.*No name is set twice in .env" "${sb}/out.txt"'
+
+echo "== comment after the value: SPACE + # stripped, TAB + # kept (like docker compose)"
+GOOD="$(rand_hex 24)"
+sb="$(new_sandbox "cm-space" "${GOOD} # (REQUIRED)")"
+run_prepare "${sb}"; rc=$?
+check "SPACE # comment stripped: accepted, written exactly (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]]'
+sb="$(new_sandbox "cm-tab" "${GOOD}${TAB}# (REQUIRED)")"
+run_prepare "${sb}"; rc=$?
+check "TAB # comment: refused, conf unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && grep -q "character that is not allowed" "${sb}/out.txt"'
+check "  password not in output" 'no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "cm-tab-v" "${GOOD}${TAB}# (REQUIRED)" "${GOOD}")"
+run_validate "${sb}"
+check "validate: TAB # comment is a FAIL, no match PASS" '! grep -q "PASS.*password matches" "${sb}/out.txt" && ! grep -q "PASS.*meets the password rules" "${sb}/out.txt"'
+
+echo "== FS_ESL_PASSWORD set in the shell: validate warns, never shows it"
+GOOD="$(rand_hex 24)"; SHELLPW="$(rand_hex 24)"
+sb="$(new_sandbox "shell-env" "${GOOD}" "${GOOD}")"
+FS_ESL_PASSWORD="${SHELLPW}" run_validate "${sb}"
+check "WARN: docker compose will use the shell value instead of .env" 'grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment.*instead of the one in .env" "${sb}/out.txt" && grep -q "unset FS_ESL_PASSWORD" "${sb}/out.txt"'
+check "  shell value not in output" 'no_secret_in "${sb}" "${SHELLPW}"'
+check "  validate still checks the .env value (match PASS)" 'grep -q "PASS.*password matches" "${sb}/out.txt"'
+sb="$(new_sandbox "shell-none" "${GOOD}" "${GOOD}")"
+( unset FS_ESL_PASSWORD; run_validate "${sb}" )
+check "no shell value: no warning" '! grep -q "set in your shell environment" "${sb}/out.txt"'
+
+echo "== INTERNAL_API_KEY / ENRS_API_URL with unsafe characters: refused before vars.xml is written"
+GOOD="$(rand_hex 24)"
+i=0
+for mid in '"' "'" '<' '>' '&' ' ' "${TAB}"; do
+  i=$((i+1)); K="$(rand_hex 12)${mid}$(rand_hex 12)"; lbl="${mid}"; [[ "${mid}" == "${TAB}" ]] && lbl="TAB"
+  sb="$(new_sandbox "ik-${i}" "${GOOD}")"; set_env "${sb}" INTERNAL_API_KEY "${K}"
+  run_prepare "${sb}"; rc=$?
+  check "INTERNAL_API_KEY with [${lbl}]: refused, vars.xml + conf unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}"'
+  check "  says generate with openssl rand -hex 32, key not shown" 'grep -q "INTERNAL_API_KEY has a character that is not allowed" "${sb}/out.txt" && grep -q "openssl rand -hex 32" "${sb}/out.txt" && no_secret_in "${sb}" "${K}"'
+  sb="$(new_sandbox "url-${i}" "${GOOD}")"; set_env "${sb}" ENRS_API_URL "http://127.0.0.1:4100/a${mid}b"
+  run_prepare "${sb}"; rc=$?
+  check "ENRS_API_URL with [${lbl}]: refused, vars.xml + conf unchanged (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -q "ENRS_API_URL has a character that is not allowed" "${sb}/out.txt"'
+done
+K="$(rand_hex 32)"
+sb="$(new_sandbox "ik-ok" "${GOOD}")"; set_env "${sb}" INTERNAL_API_KEY "${K}"
+run_prepare "${sb}"; rc=$?
+check "good INTERNAL_API_KEY + ENRS_API_URL still written to vars.xml (exit ${rc})" '[[ ${rc} -eq 0 ]] && grep -qF "FS_INTERNAL_KEY=${K}\"" "${sb}/fsconf/vars.xml" && grep -qF "ENRS_API_URL=http://127.0.0.1:4100\"" "${sb}/fsconf/vars.xml"'
+check "  key not in output" 'no_secret_in "${sb}" "${K}"'
 
 echo ""
 echo "RESULT: ${PASSED} passed, ${FAILED} failed"
