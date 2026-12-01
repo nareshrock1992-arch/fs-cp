@@ -474,6 +474,277 @@ cp "${SRC_SCRIPTS}/../.env.example" "${sb}/deploy/.env"
 run_validate "${sb}"
 check ".env.example: no duplicate / form / \$ FAIL (placeholders FAIL as before)" 'grep -q "PASS.*No name is set twice" "${sb}/out.txt" && grep -q "PASS.*No \\$ or escapes" "${sb}/out.txt" && grep -q "FAIL.*still the placeholder" "${sb}/out.txt"'
 
+
+# ---------------------------------------------------------------------------
+# Fix round 4 (review of 6e743b6): strict whole-file .env lint (SEC-8 #1/#2,
+# FS-R4/Q8-1), shell INTERNAL_API_KEY / ENRS_API_URL warning (Q8-2), validate
+# compares what docker compose resolves with .env and the FreeSWITCH files.
+# ---------------------------------------------------------------------------
+NBSP=$'\xc2\xa0'; NEL=$'\xc2\x85'; BOM=$'\xef\xbb\xbf'
+# add_line SANDBOX RAW_LINE [top] — add a raw line at the end (or the top) of .env
+add_line() {
+  if [[ "${3-}" == top ]]; then { printf '%s\n' "$2"; cat "$1/deploy/.env"; } > "$1/env.tmp"
+  else { cat "$1/deploy/.env"; printf '%s\n' "$2"; } > "$1/env.tmp"; fi
+  mv "$1/env.tmp" "$1/deploy/.env"
+}
+# refused_clean SANDBOX — prepare failed and wrote nothing
+refused_clean() { [[ ${rc} -ne 0 && "$(conf_pw "$1")" == "ClueCon" ]] && vars_unchanged "$1"; }
+LINT_FAIL_RE='FAIL.*(line [0-9]+|is set [0-9]+ times)'
+
+echo "== SEC-8 #1: text after a closing quote is refused (compose reads it as another setting)"
+GOOD="$(rand_hex 24)"; OTHER="$(rand_hex 24)"; OKEY="$(rand_hex 32)"
+for q in DQ SQ; do
+  if [[ "${q}" == DQ ]]; then qc='"'; else qc="'"; fi
+  for tgt in "FS_ESL_PASSWORD=${OTHER}" "INTERNAL_API_KEY=${OKEY}"; do
+    tname="${tgt%%=*}"
+    sb="$(new_sandbox "s81-${q}-${tname}" "${GOOD}")"; set_line "${sb}" SERVER_NAME "SERVER_NAME=${qc}omni.invalid${qc} ${tgt}"
+    run_prepare "${sb}"; rc=$?
+    check "prepare: SERVER_NAME=${q}x${q} ${tname}=... refused, nothing written (exit ${rc})" 'refused_clean "${sb}"'
+    check "  names the line and the rule, no value shown" 'grep -qE "line [0-9]+: SERVER_NAME has more text after the closing quote" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${OKEY}" && no_secret_in "${sb}" "${GOOD}"'
+    sb="$(new_sandbox "s81v-${q}-${tname}" "${GOOD}" "${GOOD}")"; set_line "${sb}" SERVER_NAME "SERVER_NAME=${qc}omni.invalid${qc} ${tgt}"
+    run_validate "${sb}"
+    check "validate: same line is a FAIL, no 'No name is set twice' PASS" 'grep -qE "FAIL.*line [0-9]+: SERVER_NAME has more text after the closing quote" "${sb}/out.txt" && ! grep -q "PASS.*No name is set twice" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${OKEY}"'
+  done
+done
+
+echo "== SEC-8 #1: a value read from a wrong line is never shown (it can hold another setting)"
+for nm in SERVER_NAME FS_CONF_DIR; do
+  v="$(dotenv_value_of "$(new_sandbox "s81leak-probe-${nm}" "${GOOD}")" "${nm}")"
+  sb="$(new_sandbox "s81leak-p-${nm}" "${GOOD}")"; set_line "${sb}" "${nm}" "${nm}=\"${v}\" FS_ESL_PASSWORD=${OTHER}"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: ${nm}=\"..\" FS_ESL_PASSWORD=.. refused, the other password not shown (exit ${rc})" 'refused_clean "${sb}" && no_secret_in "${sb}" "${OTHER}"'
+  sb="$(new_sandbox "s81leak-v-${nm}" "${GOOD}" "${GOOD}")"; set_line "${sb}" "${nm}" "${nm}=\"${v}\" FS_ESL_PASSWORD=${OTHER}"
+  run_validate "${sb}"
+  check "validate: ${nm} same line: other password not shown, stops after 2b" 'no_secret_in "${sb}" "${OTHER}" && grep -q "FAIL.*Stopped after section 2b" "${sb}/out.txt" && ! grep -q "3. FreeSWITCH Directories" "${sb}/out.txt" && grep -q "RESULT: FAILED" "${sb}/out.txt"'
+done
+sb="$(new_sandbox "s81leak-clean" "${GOOD}" "${GOOD}")"
+run_validate "${sb}"
+check "validate: clean .env still runs all sections and shows SERVER_NAME" 'grep -q "3. FreeSWITCH Directories" "${sb}/out.txt" && grep -q "parse_var SERVER_NAME: \[omni.invalid\]" "${sb}/out.txt" && ! grep -q "Stopped after section 2b" "${sb}/out.txt"'
+
+echo "== SEC-8 #2: no-break space (C2 A0) and C2 85 before the name or before = are refused"
+for ch in NBSP NEL; do
+  if [[ "${ch}" == NBSP ]]; then b="${NBSP}"; else b="${NEL}"; fi
+  for where in before-name before-eq; do
+    if [[ "${where}" == before-name ]]; then line="${b}FS_ESL_PASSWORD=${OTHER}"; else line="FS_ESL_PASSWORD${b}=${OTHER}"; fi
+    sb="$(new_sandbox "s82-${ch}-${where}" "${GOOD}")"; add_line "${sb}" "${line}"
+    run_prepare "${sb}"; rc=$?
+    check "prepare: ${ch} ${where} refused, nothing written (exit ${rc})" 'refused_clean "${sb}"'
+    check "  says 'not plain ASCII' with the line number, no value" 'grep -qE "line [0-9]+ has a character that is not plain ASCII" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${GOOD}"'
+    sb="$(new_sandbox "s82v-${ch}-${where}" "${GOOD}" "${GOOD}")"; add_line "${sb}" "${line}"
+    run_validate "${sb}"
+    check "validate: ${ch} ${where} is a FAIL" 'grep -qE "FAIL.*line [0-9]+ has a character that is not plain ASCII" "${sb}/out.txt" && ! grep -q "PASS.*No name is set twice" "${sb}/out.txt"'
+  done
+done
+sb="$(new_sandbox "s82-val" "${GOOD}")"; add_line "${sb}" "OTHER_NAME=abc${NBSP}def"
+run_prepare "${sb}"; rc=$?
+check "prepare: no-break space inside any value refused (exit ${rc})" 'refused_clean "${sb}" && grep -qE "line [0-9]+: OTHER_NAME has a character that is not plain ASCII" "${sb}/out.txt"'
+
+echo "== FS-R4 / Q8-1: a quote not closed on its line (multi-line value) is refused"
+sb="$(new_sandbox "r4-unclosed" "${GOOD}")"
+add_line "${sb}" 'CC_ADMIN_NAME="Platform Admin' top; add_line "${sb}" 'FOOTER=end"'
+run_prepare "${sb}"; rc=$?
+check "prepare: unclosed quote above the password refused, nothing written (exit ${rc})" 'refused_clean "${sb}"'
+check "  says line 1 opens a quote that is not closed, no value" 'grep -qF ".env line 1: CC_ADMIN_NAME opens a quote that is not closed on the same line" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "r4-unclosed-v" "${GOOD}" "${GOOD}")"
+add_line "${sb}" 'CC_ADMIN_NAME="Platform Admin' top; add_line "${sb}" 'FOOTER=end"'
+run_validate "${sb}"
+check "validate: unclosed quote is a FAIL (no clean pass any more)" 'grep -q "FAIL.*CC_ADMIN_NAME opens a quote" "${sb}/out.txt" && ! grep -q "PASS.*No name is set twice" "${sb}/out.txt"'
+sb="$(new_sandbox "r4-unclosed-sq" "${GOOD}")"; add_line "${sb}" "NOTE='it is" top
+run_prepare "${sb}"; rc=$?
+check "prepare: unclosed single quote refused (exit ${rc})" 'refused_clean "${sb}" && grep -q "NOTE opens a quote that is not closed" "${sb}/out.txt"'
+sb="$(new_sandbox "r4-pem" "${GOOD}")"
+add_line "${sb}" '-----END PRIVATE KEY-----"' top; add_line "${sb}" 'MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA' top; add_line "${sb}" 'TLS_KEY="-----BEGIN PRIVATE KEY-----' top
+run_prepare "${sb}"; rc=$?
+check "prepare: multi-line PEM-style quoted value refused, each line named (exit ${rc})" 'refused_clean "${sb}" && grep -q "line 1: TLS_KEY opens a quote" "${sb}/out.txt" && grep -q "line 2 is not a plain NAME=value line" "${sb}/out.txt" && grep -q "line 3 is not a plain NAME=value line" "${sb}/out.txt"'
+
+echo "== BOM, lone CR, bare name"
+sb="$(new_sandbox "bom" "${GOOD}")"; { printf '%s' "${BOM}"; cat "${sb}/deploy/.env"; } > "${sb}/env.tmp"; mv "${sb}/env.tmp" "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "prepare: BOM at the start refused (exit ${rc})" 'refused_clean "${sb}" && grep -q "line 1 starts with an invisible byte order mark" "${sb}/out.txt"'
+sb="$(new_sandbox "lonecr" "${GOOD}")"; add_line "${sb}" "A_NAME=1${CR}FS_ESL_PASSWORD=${OTHER}"
+run_prepare "${sb}"; rc=$?
+check "prepare: a CR inside a line refused (exit ${rc})" 'refused_clean "${sb}" && grep -qE "line [0-9]+ has a carriage return" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}"'
+sb="$(new_sandbox "barename" "${GOOD}")"; add_line "${sb}" "FS_ESL_PASSWORD"
+run_prepare "${sb}"; rc=$?
+check "prepare: a bare name without = refused (exit ${rc})" 'refused_clean "${sb}" && grep -qE "line [0-9]+ is not a plain NAME=value line" "${sb}/out.txt"'
+sb="$(new_sandbox "dup-lines" "${GOOD}")"; add_line "${sb}" "SERVER_NAME=omni2.invalid"
+run_prepare "${sb}"; rc=$?
+check "prepare: any name set twice (SERVER_NAME) refused, lines named (exit ${rc})" 'refused_clean "${sb}" && grep -qE "SERVER_NAME is set 2 times in .env — keep one line \(lines 1, [0-9]+\)" "${sb}/out.txt"'
+
+echo "== Q8-2: INTERNAL_API_KEY / ENRS_API_URL set in the shell: WARN, never shown"
+SHKEY="$(rand_hex 32)"
+sb="$(new_sandbox "q82-v" "${GOOD}" "${GOOD}")"
+INTERNAL_API_KEY="${SHKEY}" ENRS_API_URL="http://127.0.0.1:4999" run_validate "${sb}"
+check "validate: WARN for INTERNAL_API_KEY and ENRS_API_URL in the shell" 'grep -q "WARN.*INTERNAL_API_KEY is set in your shell environment.*instead of the one in .env" "${sb}/out.txt" && grep -q "WARN.*ENRS_API_URL is set in your shell environment" "${sb}/out.txt" && grep -q "unset INTERNAL_API_KEY" "${sb}/out.txt"'
+check "  shell key not in output, not a FAIL" 'no_secret_in "${sb}" "${SHKEY}" && ! grep -q "FAIL.*shell environment" "${sb}/out.txt"'
+sb="$(new_sandbox "q82-v-empty" "${GOOD}" "${GOOD}")"
+INTERNAL_API_KEY="" run_validate "${sb}"
+check "validate: WARN also when set to empty in the shell" 'grep -q "WARN.*INTERNAL_API_KEY is set in your shell environment" "${sb}/out.txt"'
+sb="$(new_sandbox "q82-v-none" "${GOOD}" "${GOOD}")"
+( unset INTERNAL_API_KEY ENRS_API_URL; run_validate "${sb}" )
+check "validate: no shell value -> no INTERNAL_API_KEY / ENRS_API_URL warning" '! grep -qE "(INTERNAL_API_KEY|ENRS_API_URL) is set in your shell" "${sb}/out.txt"'
+sb="$(new_sandbox "q82-p" "${GOOD}")"; K="$(dotenv_value_of "${sb}" INTERNAL_API_KEY)"
+INTERNAL_API_KEY="${SHKEY}" FS_ESL_PASSWORD="${OTHER}" run_prepare "${sb}"; rc=$?
+check "prepare: warns for shell INTERNAL_API_KEY + FS_ESL_PASSWORD, writes the .env values (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qF "FS_INTERNAL_KEY=${K}\"" "${sb}/fsconf/vars.xml" && grep -q "WARN.*INTERNAL_API_KEY is set in your shell environment" "${sb}/out.txt" && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt"'
+check "  shell values not in output" 'no_secret_in "${sb}" "${SHKEY}" && no_secret_in "${sb}" "${OTHER}"'
+
+echo "== validate: what docker compose resolves vs .env and the FreeSWITCH files (fake docker)"
+FAKED="${WORK}/stub-fakecompose"; mkdir -p "${FAKED}"
+{
+  echo '#!/usr/bin/env bash'
+  echo 'case "$1 $2" in'
+  echo '  "compose version") echo "Docker Compose version v0.0.0-fake"; exit 0 ;;'
+  echo '  "compose config")'
+  echo '    [[ -n "${FAKE_CFG_STDERR:-}" ]] && echo "WARN[0000] The \"${FAKE_CFG_STDERR}\" variable is not set. Defaulting to a blank string." >&2'
+  echo '    [[ "${FAKE_CFG_RC:-0}" == 0 ]] || exit "${FAKE_CFG_RC}"'
+  # FROM_ENV mode: like real compose, a name set in the environment of the
+  # docker process wins over the .env value (FAKE_ENV_* = the .env values)
+  echo '    if [[ "${FAKE_CFG_FROM_ENV:-0}" == 1 ]]; then'
+  echo '      e="${FS_ESL_PASSWORD-${FAKE_ENV_ESL}}"; k="${INTERNAL_API_KEY-${FAKE_ENV_KEY}}"; u="${ENRS_API_URL-${FAKE_ENV_URL}}"'
+  echo '      printf "{\n  \"services\": {\n    \"cc-backend\": {\n      \"environment\": {\n        \"FS_ESL_PASSWORD\": \"%s\"\n      }\n    },\n    \"enrs-backend\": {\n      \"environment\": {\n        \"ENRS_API_URL\": \"%s\",\n        \"ESL_PASSWORD\": \"%s\",\n        \"INTERNAL_API_KEY\": \"%s\"\n      }\n    }\n  }\n}\n" "$e" "$u" "$e" "$k"; exit 0'
+  echo '    fi'
+  echo '    cat "${FAKE_CFG_JSON}"; exit 0 ;;'
+  echo 'esac'
+  echo 'exit 1'
+} > "${FAKED}/docker"; chmod +x "${FAKED}/docker"
+# fake_json FILE CC_ESL ENRS_ESL KEY URL — compose-style indented JSON (a decoy
+# service with the same names comes first: only the right service may count)
+fake_json() {
+  cat > "$1" <<JSON
+{
+  "name": "deploy",
+  "services": {
+    "aaa-decoy": {
+      "environment": {
+        "ESL_PASSWORD": "decoy-value-not-used-0000",
+        "INTERNAL_API_KEY": "decoy-value-not-used-0000"
+      },
+      "image": "x"
+    },
+    "cc-backend": {
+      "command": null,
+      "environment": {
+        "FS_ESL_HOST": "host.docker.internal",
+        "FS_ESL_PASSWORD": "$2",
+        "FS_ESL_PORT": "8021"
+      },
+      "image": "x"
+    },
+    "enrs-backend": {
+      "environment": {
+        "ENRS_API_URL": "$5",
+        "ESL_PASSWORD": "$3",
+        "INTERNAL_API_KEY": "$4"
+      },
+      "image": "x"
+    }
+  }
+}
+JSON
+}
+STDERR_SECRET="$(rand_hex 16)"
+# cmp_sandbox NAME — prepare run (conf + vars.xml written), .env values in E_ESL/E_KEY/E_URL
+cmp_sandbox() {
+  sb="$(new_sandbox "$1" "${GOOD}")"; run_prepare "${sb}"
+  E_ESL="${GOOD}"; E_KEY="$(dotenv_value_of "${sb}" INTERNAL_API_KEY)"; E_URL="$(dotenv_value_of "${sb}" ENRS_API_URL)"
+}
+run_validate_cfg() { FAKE_CFG_JSON="$1/cfg.json" FAKE_CFG_STDERR="${STDERR_SECRET}" PATH="${FAKED}:${PATH}" bash "$1/deploy/scripts/validate-deployment.sh" > "$1/out.txt" 2>&1; }
+CMP_FAIL='FAIL.*docker compose gives'
+
+cmp_sandbox cfg-match; fake_json "${sb}/cfg.json" "${E_ESL}" "${E_ESL}" "${E_KEY}" "${E_URL}"
+run_validate_cfg "${sb}"
+check "compose = .env = files: 4 PASS (cc-backend + enrs-backend ESL, key, URL), no compose FAIL" '[[ "$(grep -c "PASS.*docker compose gives .* the same value as .env and" "${sb}/out.txt")" == 4 ]] && ! grep -q "${CMP_FAIL}" "${sb}/out.txt"'
+check "  compose warnings counted, not shown (stderr text not in output)" 'grep -q "docker compose printed 1 warning line" "${sb}/out.txt" && no_secret_in "${sb}" "${STDERR_SECRET}"'
+check "  no value in output" 'no_secret_in "${sb}" "${E_ESL}" && no_secret_in "${sb}" "${E_KEY}"'
+
+cmp_sandbox cfg-esl; fake_json "${sb}/cfg.json" "${OTHER}" "${E_ESL}" "${E_KEY}" "${E_URL}"
+run_validate_cfg "${sb}"
+check "compose gives cc-backend another ESL password: FAIL vs .env and vs event_socket.conf.xml (names only)" 'grep -q "FAIL.*docker compose gives cc-backend FS_ESL_PASSWORD a different value than FS_ESL_PASSWORD in .env" "${sb}/out.txt" && grep -q "FAIL.*docker compose gives cc-backend FS_ESL_PASSWORD a different value than event_socket.conf.xml" "${sb}/out.txt" && grep -q "PASS.*enrs-backend ESL_PASSWORD the same value" "${sb}/out.txt"'
+check "  neither value shown, usual causes shown" 'no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${E_ESL}" && grep -q "Usual causes" "${sb}/out.txt"'
+
+cmp_sandbox cfg-empty; fake_json "${sb}/cfg.json" "${E_ESL}" "" "${E_KEY}" "${E_URL}"
+run_validate_cfg "${sb}"
+check "compose gives enrs-backend an EMPTY ESL password (Q8-1 effect): FAIL" 'grep -q "FAIL.*docker compose gives enrs-backend ESL_PASSWORD a different value than FS_ESL_PASSWORD in .env" "${sb}/out.txt"'
+
+cmp_sandbox cfg-key; fake_json "${sb}/cfg.json" "${E_ESL}" "${E_ESL}" "${SHKEY}" "${E_URL}"
+run_validate_cfg "${sb}"
+check "compose gives enrs-backend another INTERNAL_API_KEY (shell, Q8-2): FAIL vs .env and vars.xml" 'grep -q "FAIL.*enrs-backend INTERNAL_API_KEY a different value than INTERNAL_API_KEY in .env" "${sb}/out.txt" && grep -q "FAIL.*enrs-backend INTERNAL_API_KEY a different value than vars.xml FS_INTERNAL_KEY" "${sb}/out.txt" && no_secret_in "${sb}" "${SHKEY}" && no_secret_in "${sb}" "${E_KEY}"'
+
+cmp_sandbox cfg-url; fake_json "${sb}/cfg.json" "${E_ESL}" "${E_ESL}" "${E_KEY}" "http://127.0.0.1:4999"
+run_validate_cfg "${sb}"
+check "compose gives enrs-backend another ENRS_API_URL: FAIL" 'grep -q "FAIL.*enrs-backend ENRS_API_URL a different value than ENRS_API_URL in .env" "${sb}/out.txt"'
+
+cmp_sandbox cfg-vars; fake_json "${sb}/cfg.json" "${E_ESL}" "${E_ESL}" "${E_KEY}" "${E_URL}"
+NEWK="$(rand_hex 32)"; sed -i "s/FS_INTERNAL_KEY=[0-9a-f]*\"/FS_INTERNAL_KEY=${NEWK}\"/" "${sb}/fsconf/vars.xml"
+run_validate_cfg "${sb}"
+check "vars.xml FS_INTERNAL_KEY differs from compose (= .env): FAIL vs vars.xml only" 'grep -q "FAIL.*INTERNAL_API_KEY a different value than vars.xml FS_INTERNAL_KEY" "${sb}/out.txt" && ! grep -q "FAIL.*INTERNAL_API_KEY a different value than INTERNAL_API_KEY in .env" "${sb}/out.txt" && no_secret_in "${sb}" "${NEWK}"'
+
+sb="$(new_sandbox "cfg-novars" "${GOOD}" "${GOOD}")"; E_KEY="$(dotenv_value_of "${sb}" INTERNAL_API_KEY)"
+fake_json "${sb}/cfg.json" "${GOOD}" "${GOOD}" "${E_KEY}" "http://127.0.0.1:4100"
+run_validate_cfg "${sb}"
+check "vars.xml without FS_INTERNAL_KEY: FAIL 'has no value' (prepare not run)" 'grep -q "FAIL.*vars.xml FS_INTERNAL_KEY has no value" "${sb}/out.txt"'
+
+cmp_sandbox cfg-fails; fake_json "${sb}/cfg.json" "${E_ESL}" "${E_ESL}" "${E_KEY}" "${E_URL}"
+FAKE_CFG_RC=1 run_validate_cfg "${sb}"
+check "docker compose config fails: WARN 'could not check what Docker resolves', its stderr not shown" 'grep -q "WARN.*Could not check what Docker resolves" "${sb}/out.txt" && no_secret_in "${sb}" "${STDERR_SECRET}" && ! grep -q "${CMP_FAIL}" "${sb}/out.txt"'
+
+echo "== validate asks docker compose with the shell as it is (before setting its own variables)"
+run_validate_env() { FAKE_CFG_FROM_ENV=1 FAKE_ENV_ESL="${E_ESL}" FAKE_ENV_KEY="${E_KEY}" FAKE_ENV_URL="${E_URL}" PATH="${FAKED}:${PATH}" bash "$1/deploy/scripts/validate-deployment.sh" > "$1/out.txt" 2>&1; }
+cmp_sandbox env-none
+( unset FS_ESL_PASSWORD INTERNAL_API_KEY ENRS_API_URL; run_validate_env "${sb}" )
+check "no shell values: compose (env-aware fake) = .env = files, 4 PASS" '[[ "$(grep -c "PASS.*docker compose gives .* the same value as .env and" "${sb}/out.txt")" == 4 ]] && ! grep -q "${CMP_FAIL}" "${sb}/out.txt"'
+SHPW="$(rand_hex 24)"
+cmp_sandbox env-esl
+( unset INTERNAL_API_KEY ENRS_API_URL; export FS_ESL_PASSWORD="${SHPW}"; run_validate_env "${sb}" )
+check "exported FS_ESL_PASSWORD in the shell: compose check FAILs for both backends (WARN + FAIL)" 'grep -q "FAIL.*cc-backend FS_ESL_PASSWORD a different value than FS_ESL_PASSWORD in .env" "${sb}/out.txt" && grep -q "FAIL.*enrs-backend ESL_PASSWORD a different value than event_socket.conf.xml" "${sb}/out.txt" && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt" && no_secret_in "${sb}" "${SHPW}"'
+cmp_sandbox env-key
+( unset FS_ESL_PASSWORD ENRS_API_URL; export INTERNAL_API_KEY="${SHKEY}"; run_validate_env "${sb}" )
+check "exported INTERNAL_API_KEY in the shell (Q8-2): compose check FAILs vs .env and vars.xml" 'grep -q "FAIL.*enrs-backend INTERNAL_API_KEY a different value than INTERNAL_API_KEY in .env" "${sb}/out.txt" && grep -q "FAIL.*INTERNAL_API_KEY a different value than vars.xml FS_INTERNAL_KEY" "${sb}/out.txt" && grep -q "PASS.*cc-backend FS_ESL_PASSWORD the same value" "${sb}/out.txt" && no_secret_in "${sb}" "${SHKEY}"'
+cmp_sandbox env-url
+( unset FS_ESL_PASSWORD INTERNAL_API_KEY; export ENRS_API_URL="http://127.0.0.1:4999"; run_validate_env "${sb}" )
+check "exported ENRS_API_URL in the shell: compose check FAILs" 'grep -q "FAIL.*enrs-backend ENRS_API_URL a different value than vars.xml ENRS_API_URL" "${sb}/out.txt"'
+
+cmp_sandbox cfg-missing
+run_validate "${sb}"
+check "docker compose not available: WARN 'could not check what Docker resolves'" 'grep -q "WARN.*Could not check what Docker resolves: docker compose is not available" "${sb}/out.txt"'
+
+cmp_sandbox cfg-noservice; printf '{\n  "name": "deploy",\n  "services": {\n    "other": {\n      "image": "x"\n    }\n  }\n}\n' > "${sb}/cfg.json"
+run_validate_cfg "${sb}"
+check "compose output without the backends: WARN, no PASS" 'grep -q "WARN.*Could not check what Docker resolves: no ESL password" "${sb}/out.txt" && ! grep -q "PASS.*docker compose gives" "${sb}/out.txt"'
+
+echo "== lib: compose_env_value reads only the right service, turns \$\$ back into \$"
+J="${WORK}/j.json"; fake_json "${J}" "cc-v" "enrs-v" 'k$$v' "u"
+if ( source "${SRC_SCRIPTS}/lib/esl-password.sh"; [[ "$(compose_env_value enrs-backend ESL_PASSWORD < "${J}")" == "enrs-v" && "$(compose_env_value cc-backend FS_ESL_PASSWORD < "${J}")" == "cc-v" && "$(compose_env_value enrs-backend INTERNAL_API_KEY < "${J}")" == 'k$v' ]] ); then
+  ok "right service, decoy ignored, \$\$ -> \$"; else bad "right service, decoy ignored, \$\$ -> \$"; fi
+if ( source "${SRC_SCRIPTS}/lib/esl-password.sh"; ! compose_env_value cc-backend ESL_PASSWORD < "${J}" >/dev/null ); then
+  ok "  name not in that service -> not found (exit 3)"; else bad "  name not in that service -> not found (exit 3)"; fi
+
+echo "== round 4: legit configs still pass the whole-file check"
+for form in plain b64 dq sq comment crlf hashline emdash; do
+  P="$(rand_hex 24)"; [[ "${form}" == b64 ]] && P="$(rand_mixed)"
+  case "${form}" in
+    dq) V="\"${P}\"" ;; sq) V="'${P}'" ;; comment) V="${P}   # (REQUIRED)" ;;
+    emdash) V="${P}   # (REQUIRED — openssl rand -hex 24)" ;; *) V="${P}" ;;
+  esac
+  sb="$(new_sandbox "r4-legit-${form}" "${V}")"
+  [[ "${form}" == hashline ]] && add_line "${sb}" "#FS_ESL_PASSWORD=${OTHER}" top && add_line "${sb}" "  # INTERNAL_API_KEY=x — old"
+  add_line "${sb}" 'INITIAL_ADMIN_NAME="System Administrator"'; add_line "${sb}" ""; add_line "${sb}" "EMPTY_ONE="
+  [[ "${form}" == crlf ]] && sed -i 's/$/\r/' "${sb}/deploy/.env"
+  run_prepare "${sb}"; rc=$?
+  check "prepare ${form}: accepted, written exactly, no ERROR (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${P}" ]] && ! grep -q "ERROR" "${sb}/out.txt" && no_secret_in "${sb}" "${P}"'
+  run_validate "${sb}"
+  check "validate ${form}: no .env line FAIL, PASS 'No name is set twice', match PASS" '! grep -qE "${LINT_FAIL_RE}" "${sb}/out.txt" && grep -q "PASS.*No name is set twice" "${sb}/out.txt" && grep -q "PASS.*password matches" "${sb}/out.txt" && no_secret_in "${sb}" "${P}"'
+done
+sb="$(new_sandbox "r4-example" "${GOOD}")"
+KX="$(rand_hex 32)"; RX="$(rand_hex 20)"
+sed -E "s|^FS_ESL_PASSWORD=CHANGE_ME_esl_password|FS_ESL_PASSWORD=${GOOD}|; s|^FS_CONF_DIR=[^ ]*|FS_CONF_DIR=${sb}/fsconf|; \
+  s|^INTERNAL_API_KEY=REPLACE_WITH_RANDOM_HEX_32|INTERNAL_API_KEY=${KX}|; s|^REDIS_PASSWORD=CHANGE_ME_redis|REDIS_PASSWORD=${RX}|" \
+  "${SRC_SCRIPTS}/../.env.example" > "${sb}/deploy/.env"
+run_prepare "${sb}"; rc=$?
+check "filled .env.example: prepare accepted, password + key written (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qF "FS_INTERNAL_KEY=${KX}\"" "${sb}/fsconf/vars.xml" && no_secret_in "${sb}" "${KX}"'
+run_validate "${sb}"
+check "filled .env.example: validate has no .env line FAIL" '! grep -qE "${LINT_FAIL_RE}" "${sb}/out.txt" && grep -q "PASS.*No name is set twice" "${sb}/out.txt" && no_secret_in "${sb}" "${RX}"'
+
 echo ""
 echo "RESULT: ${PASSED} passed, ${FAILED} failed"
 if [[ ${FAILED} -eq 0 ]]; then exit 0; else exit 1; fi

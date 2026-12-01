@@ -207,7 +207,9 @@ dotenv_duplicate_problem() {
   for name in "$@"; do
     n="$(grep -cE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null)" || true
     plain="$(grep -cE "^${name}=" "${file}" 2>/dev/null)" || true
-    if (( ${n:-0} > 1 )); then
+    # Two or more plain NAME= lines are reported (with line numbers) by
+    # dotenv_lint_problem; here only a repeat that involves another form.
+    if (( ${n:-0} > 1 && ${plain:-0} < 2 )); then
       echo "${name} is set ${n} times in $(basename "${file}") — keep one line"
       rc=1
     fi
@@ -217,6 +219,135 @@ dotenv_duplicate_problem() {
     fi
   done
   return "${rc}"
+}
+
+# dotenv_lint_problem FILE
+# Strict check of the WHOLE .env file, so every line means the same thing to
+# docker compose and to these scripts. Every line that is not blank and not a
+# comment (# after optional spaces/TABs) must be exactly
+#     NAME=value
+# NAME: letters, digits, _ (not starting with a digit), at the very start of
+# the line, = right after it. The value is either
+#   - without quotes: no quote characters, no spaces or TABs, or
+#   - ONE quoted string ('...' or "...") that is closed on the same line,
+# optionally followed by spaces and a #comment. Also refused: any byte above
+# 0x7F outside comments (a no-break space looks like a space but is not one
+# for these scripts, while docker compose treats it as one), a byte order mark
+# (BOM), a CR that is not part of a CRLF line end. The same NAME on two lines
+# is refused too. Runs with LC_ALL=C (bytes, the same on every system).
+# Prints one plain message per problem (line number + rule, never a value)
+# and returns 1; prints nothing and returns 0 for a clean file.
+dotenv_lint_problem() (
+  export LC_ALL=C
+  local file="${1}" f line n=0 rc=0 name rest q body val tail problem nm
+  local -A seen_lines=()
+  local order=()
+  f="$(basename "${file}")"
+  _hb() { [[ "${1}" == *[$'\x80'-$'\xff']* ]]; }
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    n=$((n+1))
+    line="${line%$'\r'}"
+    if (( n == 1 )) && [[ "${line}" == $'\xef\xbb\xbf'* ]]; then
+      echo "${f} line 1 starts with an invisible byte order mark (BOM). Save the file as UTF-8 without BOM"
+      rc=1; continue
+    fi
+    if [[ "${line}" == *$'\r'* ]]; then
+      echo "${f} line ${n} has a carriage return (CR) inside the line. Save the file with normal line endings"
+      rc=1; continue
+    fi
+    [[ "${line}" =~ ^[[:blank:]]*$ ]] && continue
+    [[ "${line}" =~ ^[[:blank:]]*# ]] && continue
+    if [[ ! "${line}" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      if _hb "${line}"; then
+        echo "${f} line ${n} has a character that is not plain ASCII (for example a no-break space). Retype the line with plain characters as NAME=value"
+      else
+        echo "${f} line ${n} is not a plain NAME=value line. Start the line with the name, then = and the value (no export, no spaces before the name or around =, no colon)"
+      fi
+      rc=1; continue
+    fi
+    name="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
+    [[ -n "${seen_lines[${name}]+x}" ]] || order+=("${name}")
+    seen_lines[${name}]+="${seen_lines[${name}]:+, }${n}"
+    problem=""
+    case "${rest:0:1}" in
+      '"'|"'")
+        q="${rest:0:1}"; body="${rest:1}"
+        if [[ "${body}" != *"${q}"* ]]; then
+          problem="${name} opens a quote that is not closed on the same line. Keep the value on one line and close the quote (docker compose would read the next lines as part of this value)"
+        else
+          val="${body%%"${q}"*}"; tail="${body#*"${q}"}"
+          if [[ -n "${tail}" && ! "${tail}" =~ ^\ +# ]]; then
+            problem="${name} has more text after the closing quote. Only spaces and a #comment may follow it (docker compose could read that text as another setting)"
+          elif _hb "${val}"; then
+            problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
+          fi
+        fi
+        ;;
+      *)
+        if [[ "${rest}" =~ ^([^[:space:]]*)(\ +#.*)?$ ]]; then
+          val="${BASH_REMATCH[1]}"
+          if [[ "${val}" == *[\"\']* ]]; then
+            problem="${name} has a quote character that is not allowed inside a value. Put the whole value in one pair of quotes, or remove the quote"
+          elif _hb "${val}"; then
+            problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
+          fi
+        elif _hb "${rest%%[[:space:]]#*}"; then
+          problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
+        else
+          problem="${name} has a space or TAB, a character that is not allowed in a value without quotes. Put the whole value in one pair of quotes (only spaces and a #comment may follow a value)"
+        fi
+        ;;
+    esac
+    if [[ -n "${problem}" ]]; then
+      echo "${f} line ${n}: ${problem}"
+      rc=1
+    fi
+  done < "${file}"
+  for nm in "${order[@]}"; do
+    if [[ "${seen_lines[${nm}]}" == *,* ]]; then
+      echo "${nm} is set $(( $(tr -cd ',' <<< "${seen_lines[${nm}]}" | wc -c) + 1 )) times in ${f} — keep one line (lines ${seen_lines[${nm}]})"
+      rc=1
+    fi
+  done
+  return "${rc}"
+)
+
+# compose_env_value SERVICE NAME   (reads `docker compose config --format json` on stdin)
+# Prints the value docker compose gives NAME in SERVICE's environment, as the
+# JSON text between the quotes with $$ turned back into $ (compose writes a
+# literal $ as $$). Other JSON escapes (\" \\ & ...) are left as they are:
+# values the deploy scripts accept never contain them, so such a value can
+# only differ. Returns 3 if SERVICE/NAME is not in the output. Expects the
+# indented JSON docker compose prints (one key per line). Output stays in
+# memory (command substitution); never print it.
+compose_env_value() {
+  local v
+  v="$(tr -d '\r' | awk -v s="${1}" -v k="${2}" '
+    BEGIN { ss = "    \"" s "\": {"; ee = "      \"environment\": {"; kk = "        \"" k "\": \"" }
+    $0 == ss { insvc = 1; next }
+    insvc && /^    [^ ]/ { insvc = 0; inenv = 0 }
+    insvc && $0 == ee { inenv = 1; next }
+    inenv && /^      [^ ]/ { inenv = 0 }
+    inenv && index($0, kk) == 1 { v = substr($0, length(kk) + 1); sub(/,$/, "", v); sub(/"$/, "", v); print v; found = 1; exit }
+    END { if (!found) exit 3 }')" || return 3
+  printf '%s\n' "${v//\$\$/\$}"
+}
+
+# vars_xml_value FILE NAME
+# Value of the LAST <X-PRE-PROCESS cmd="set" data="NAME=..."/> in vars.xml
+# (FreeSWITCH uses the last one). Returns 1 if there is none.
+vars_xml_value() {
+  local line
+  line="$(grep -o "data=\"${2}=[^\"]*\"" "${1}" 2>/dev/null | tail -n 1)" || true
+  [[ -n "${line}" ]] || return 1
+  line="${line#data=\"${2}=}"
+  printf '%s\n' "${line%\"}"
+}
+
+# same_secret A B
+# Returns 0 if A and B are the same, compared by sha256 (prefix), in memory.
+same_secret() {
+  [[ "$(printf '%s' "${1-}" | sha256sum | cut -c1-16)" == "$(printf '%s' "${2-}" | sha256sum | cut -c1-16)" ]]
 }
 
 # dotenv_interpolation_problem FILE NAME...

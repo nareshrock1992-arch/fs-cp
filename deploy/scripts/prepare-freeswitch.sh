@@ -53,6 +53,14 @@ parse_var() {
   dotenv_value "${ENV_FILE}" "${1}"
 }
 
+# Names set in the shell that runs this script (before they are overwritten
+# below): docker compose would give the containers the shell value, while this
+# script writes the .env value. Only "set or not" is kept, never the value.
+SHELL_SET_NAMES=()
+[[ -n "${FS_ESL_PASSWORD+yes}" ]]  && SHELL_SET_NAMES+=(FS_ESL_PASSWORD)
+[[ -n "${INTERNAL_API_KEY+yes}" ]] && SHELL_SET_NAMES+=(INTERNAL_API_KEY)
+[[ -n "${ENRS_API_URL+yes}" ]]     && SHELL_SET_NAMES+=(ENRS_API_URL)
+
 FS_CONF_DIR=$(parse_var FS_CONF_DIR)
 FS_ESL_PASSWORD=$(parse_var FS_ESL_PASSWORD)
 INTERNAL_API_KEY=$(parse_var INTERNAL_API_KEY)
@@ -62,6 +70,23 @@ ENRS_API_URL=$(parse_var ENRS_API_URL)
 # Validate — reject placeholders
 # ---------------------------------------------------------------------------
 step "Validating .env"
+
+for SHELL_NAME in "${SHELL_SET_NAMES[@]}"; do
+  warn "${SHELL_NAME} is set in your shell environment — this script writes the value from .env, but docker compose would give the containers the shell value"
+  warn "  Run: unset ${SHELL_NAME}   before docker compose up"
+done
+
+# The whole .env must be plain NAME=value lines (one line per name, no
+# multi-line or half-quoted values, plain ASCII), so docker compose and this
+# script read the same values. Every problem is listed; the script stops below,
+# before anything is written.
+ENV_LINT_BAD=0
+if ! LINT_PROBLEM="$(dotenv_lint_problem "${ENV_FILE}")"; then
+  ENV_LINT_BAD=1
+  while IFS= read -r LINT_LINE; do
+    [[ -n "${LINT_LINE}" ]] && echo -e "${RED}  ERROR${NC} ${LINT_LINE}" >&2
+  done <<< "${LINT_PROBLEM}"
+fi
 
 # Each name only once, as a plain NAME=value line: docker compose silently uses
 # the LAST line (and also reads "export NAME=", " NAME = v", "NAME: v"), so two
@@ -96,6 +121,10 @@ fi
 if ! VARS_PROBLEM="$(vars_xml_value_problem ENRS_API_URL "${ENRS_API_URL}" "Use a plain URL such as http://127.0.0.1:4100")"; then
   die "${VARS_PROBLEM}\n       Fix it in ${ENV_FILE}, then run this script again."
 fi
+# Stop here, before any value is shown or written: with a wrong .env line a
+# value can hold text of another setting (for example a password).
+[[ "${ENV_LINT_BAD}" -eq 0 ]] \
+  || die "${ENV_FILE} has lines docker compose may read differently (listed above). Nothing was changed.\n       Fix those lines, then run this script again."
 [[ -d "${FS_CONF_DIR}" ]] \
   || die "FS_CONF_DIR does not exist: ${FS_CONF_DIR}\n       Run prepare-directories.sh first."
 

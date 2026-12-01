@@ -21,6 +21,27 @@ fail() { echo -e "  ${RED}FAIL${NC}  $1"; FAIL=$((FAIL+1)); }
 step() { echo -e "\n${BOLD}[ $1 ]${NC}"; }
 info() { echo -e "  ${BLUE}    ${NC}  $1"; }
 
+print_summary() {
+  echo ""
+  echo -e "${BOLD}══════════════════════════════════════════════════════════${NC}"
+  echo -e "${BOLD}   Summary${NC}"
+  echo -e "${BOLD}══════════════════════════════════════════════════════════${NC}"
+  echo -e "  ${GREEN}PASS${NC}  ${PASS}"
+  echo -e "  ${YELLOW}WARN${NC}  ${WARN}"
+  echo -e "  ${RED}FAIL${NC}  ${FAIL}"
+  echo ""
+
+  if [[ ${FAIL} -gt 0 ]]; then
+    echo -e "  ${RED}${BOLD}RESULT: FAILED — address FAIL items before going live${NC}"
+    exit 1
+  elif [[ ${WARN} -gt 0 ]]; then
+    echo -e "  ${YELLOW}${BOLD}RESULT: WARNINGS — review WARN items${NC}"
+  else
+    echo -e "  ${GREEN}${BOLD}RESULT: ALL VALIDATION CHECKS PASSED${NC}"
+  fi
+  echo ""
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${DEPLOY_DIR}/.env"
@@ -42,12 +63,30 @@ parse_var() {
 # the shell that runs this check: docker compose would use that value instead
 # of the one in .env. Only "set or not" is kept, never the value.
 SHELL_ESL_PASSWORD_SET="${FS_ESL_PASSWORD+yes}"
+SHELL_INTERNAL_API_KEY_SET="${INTERNAL_API_KEY+yes}"
+SHELL_ENRS_API_URL_SET="${ENRS_API_URL+yes}"
+
+# What docker compose resolves for the backends (compared in section 2b) is
+# read NOW, before this script sets FS_ESL_PASSWORD, INTERNAL_API_KEY, ... of
+# its own: an exported shell variable would otherwise be overwritten with the
+# .env value and compose would never see the shell value. `docker compose
+# config` starts no container. The output stays in memory (never printed or
+# written to a file); stderr is not shown (warnings can echo text after a $).
+COMPOSE="docker compose"
+${COMPOSE} version &>/dev/null || COMPOSE="docker-compose"
+COMPOSE_OK=0; ${COMPOSE} version &>/dev/null && COMPOSE_OK=1
+CFG_JSON=""; CFG_RC=1; CFG_WARN_N=0
+if [[ ${COMPOSE_OK} -eq 1 ]]; then
+  CFG_JSON="$(${COMPOSE} config --format json 2>/dev/null)"; CFG_RC=$?
+  CFG_WARN_N="$(${COMPOSE} config --format json 2>&1 >/dev/null | grep -c . || true)"
+fi
 
 # Every name this script reads from .env (checked for duplicate lines below).
 ENV_NAMES_READ=(SERVER_NAME CC_BACKEND_PORT ENRS_BACKEND_PORT REDIS_PASSWORD \
                 FS_ESL_PORT FS_ESL_PASSWORD FS_CONF_DIR FS_SCRIPT_DIR \
                 FS_RECORDING_DIR POSTGRES_ADMIN_USER CC_DB_NAME ENRS_DB_NAME \
-                CC_ADMIN_PASSWORD CC_API_BASE ENRS_API_BASE)
+                CC_ADMIN_PASSWORD CC_API_BASE ENRS_API_BASE \
+                INTERNAL_API_KEY ENRS_API_URL)
 
 SERVER_NAME=$(parse_var SERVER_NAME)
 CC_BACKEND_PORT=$(parse_var CC_BACKEND_PORT)
@@ -68,9 +107,8 @@ CC_ADMIN_PASSWORD=$(parse_var CC_ADMIN_PASSWORD)
 CC_ADMIN_PASSWORD="${CC_ADMIN_PASSWORD:-admin123}"
 CC_API_BASE=$(parse_var CC_API_BASE)
 ENRS_API_BASE=$(parse_var ENRS_API_BASE)
-
-COMPOSE="docker compose"
-${COMPOSE} version &>/dev/null || COMPOSE="docker-compose"
+INTERNAL_API_KEY=$(parse_var INTERNAL_API_KEY)
+ENRS_API_URL=$(parse_var ENRS_API_URL)
 
 echo ""
 echo -e "${BOLD}══════════════════════════════════════════════════════════${NC}"
@@ -83,6 +121,16 @@ echo -e "${BOLD}═════════════════════�
 # ---------------------------------------------------------------------------
 step "1. .env Parsing"
 
+# The whole .env: plain NAME=value lines only (no multi-line or half-quoted
+# values, nothing after a closing quote, plain ASCII), each name once. Plus,
+# for the names read here, every form docker compose reads ("export NAME=",
+# " NAME = v", "NAME: v") counts. Docker compose silently uses the LAST line.
+# Checked first: when a line is wrong, a value read from it can contain the
+# text of another setting (for example a password), so no value is shown then.
+LINT_OK=1; LINT_PROBLEM="$(dotenv_lint_problem "${ENV_FILE}")" || LINT_OK=0
+DUP_OK=1; DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" "${ENV_NAMES_READ[@]}")" || DUP_OK=0
+ENV_CLEAN=1; [[ ${LINT_OK} -eq 1 && ${DUP_OK} -eq 1 ]] || ENV_CLEAN=0
+
 PARSE_VARS=(SERVER_NAME FS_CONF_DIR FS_SCRIPT_DIR FS_RECORDING_DIR \
             FS_ESL_PASSWORD REDIS_PASSWORD CC_API_BASE ENRS_API_BASE)
 PARSE_FAIL=0
@@ -92,7 +140,7 @@ for VAR in "${PARSE_VARS[@]}"; do
     fail "parse_var ${VAR}: empty (missing from .env)"
     PARSE_FAIL=1
   elif [[ "$VAL" == *"#"* ]]; then
-    if [[ "$VAR" =~ (PASSWORD|SECRET|KEY) ]]; then
+    if [[ "$VAR" =~ (PASSWORD|SECRET|KEY) || ${ENV_CLEAN} -eq 0 ]]; then
       fail "parse_var ${VAR}: contains # artifact (value hidden, ${#VAL} chars)"
     else
       fail "parse_var ${VAR}: contains # artifact: [${VAL}]"
@@ -101,20 +149,20 @@ for VAR in "${PARSE_VARS[@]}"; do
   elif [[ "$VAR" =~ (PASSWORD|SECRET|KEY) ]]; then
     # Secrets: never print the value.
     pass "parse_var ${VAR}: (set, ${#VAL} chars)"
+  elif [[ ${ENV_CLEAN} -eq 0 ]]; then
+    pass "parse_var ${VAR}: (set, ${#VAL} chars; not shown until the .env lines below are fixed)"
   else
     pass "parse_var ${VAR}: [${VAL}]"
   fi
 done
 [[ $PARSE_FAIL -eq 0 ]] && info "All .env values parsed cleanly — no comment artifacts"
 
-# Each name only once, as a plain NAME=value line: docker compose silently
-# uses the LAST line and also reads "export NAME=", " NAME = v", "NAME: v".
-if DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" "${ENV_NAMES_READ[@]}")"; then
+if [[ ${ENV_CLEAN} -eq 1 ]]; then
   pass "No name is set twice in .env (each one is a plain NAME=value line)"
 else
   while IFS= read -r DUP_LINE; do
     [[ -n "${DUP_LINE}" ]] && fail "${DUP_LINE}"
-  done <<< "${DUP_PROBLEM}"
+  done <<< "${LINT_PROBLEM}"$'\n'"${DUP_PROBLEM}"
 fi
 
 # $ (and backslash inside double quotes) are changed by docker compose, so this
@@ -136,6 +184,15 @@ fi
 if [[ -n "${SHELL_ESL_PASSWORD_SET}" ]]; then
   warn "FS_ESL_PASSWORD is set in your shell environment — docker compose will use that value instead of the one in .env"
   info "Run: unset FS_ESL_PASSWORD   then: docker compose up -d --no-deps cc-backend enrs-backend"
+fi
+# Same for the values FreeSWITCH gets through vars.xml (from .env).
+if [[ -n "${SHELL_INTERNAL_API_KEY_SET}" ]]; then
+  warn "INTERNAL_API_KEY is set in your shell environment — docker compose will use that value instead of the one in .env (FreeSWITCH vars.xml has the .env value)"
+  info "Run: unset INTERNAL_API_KEY   then: docker compose up -d --no-deps enrs-backend"
+fi
+if [[ -n "${SHELL_ENRS_API_URL_SET}" ]]; then
+  warn "ENRS_API_URL is set in your shell environment — docker compose will use that value instead of the one in .env (FreeSWITCH vars.xml has the .env value)"
+  info "Run: unset ENRS_API_URL   then: docker compose up -d --no-deps enrs-backend"
 fi
 
 # ---------------------------------------------------------------------------
@@ -169,7 +226,11 @@ if [[ -f "${ESL_CONF}" ]]; then
     info "Fix: sudo bash scripts/prepare-freeswitch.sh"
   fi
 else
-  fail "event_socket.conf.xml not found at ${ESL_CONF}"
+  if [[ ${ENV_CLEAN} -eq 1 ]]; then
+    fail "event_socket.conf.xml not found at ${ESL_CONF}"
+  else
+    fail "event_socket.conf.xml not found under FS_CONF_DIR (path not shown until the .env lines in section 1 are fixed)"
+  fi
 fi
 
 # Live ESL authentication test
@@ -191,6 +252,77 @@ if command -v fs_cli &>/dev/null; then
   fi
 else
   warn "fs_cli not found — skipping live ESL auth test"
+fi
+
+# ---------------------------------------------------------------------------
+# 2b. WHAT DOCKER COMPOSE GIVES THE BACKENDS — vs .env and the FreeSWITCH files
+# ---------------------------------------------------------------------------
+# `docker compose config` resolves .env and the shell exactly like
+# `docker compose up` (no container is started). Values stay in memory and are
+# compared by sha256; they are never printed or written to a file. Its stderr
+# is not shown: compose warnings can echo text that follows a $ in a value.
+step "2b. Docker Compose values vs FreeSWITCH files"
+
+CFG_CHECKED=0; CFG_BAD=0
+compose_compare() {  # SERVICE KEY ENV_NAME ENV_VALUE FILE_LABEL FILE_VALUE FILE_FOUND(yes|no)
+  local svc="$1" key="$2" en="$3" ev="$4" fl="$5" fv="$6" ff="$7" cv bad=0
+  if ! cv="$(printf '%s\n' "${CFG_JSON}" | compose_env_value "${svc}" "${key}")"; then
+    info "docker compose does not pass ${key} to ${svc} here (not compared)"
+    return 0
+  fi
+  CFG_CHECKED=$((CFG_CHECKED+1))
+  if ! same_secret "${cv}" "${ev}"; then
+    fail "docker compose gives ${svc} ${key} a different value than ${en} in .env"; bad=1
+  fi
+  if [[ "${ff}" != yes ]]; then
+    fail "${fl} has no value, so ${svc} ${key} could not be compared with it (run: sudo bash scripts/prepare-freeswitch.sh)"; bad=1
+  elif ! same_secret "${cv}" "${fv}"; then
+    fail "docker compose gives ${svc} ${key} a different value than ${fl}"; bad=1
+  fi
+  if [[ ${bad} -eq 0 ]]; then
+    pass "docker compose gives ${svc} ${key} the same value as .env and ${fl}"
+  else
+    CFG_BAD=1
+  fi
+}
+
+if [[ ${COMPOSE_OK} -ne 1 ]]; then
+  warn "Could not check what Docker resolves: docker compose is not available here"
+else
+  # CFG_JSON / CFG_RC / CFG_WARN_N were read at the top (before this script
+  # set any variable of its own).
+  if [[ ${CFG_RC} -ne 0 || -z "${CFG_JSON}" ]]; then
+    warn "Could not check what Docker resolves: 'docker compose config' failed"
+    info "Its messages are not shown here (they can contain parts of .env values). Run: docker compose config -q"
+  else
+    [[ "${CFG_WARN_N:-0}" -eq 0 ]] \
+      || info "docker compose printed ${CFG_WARN_N} warning line(s), not shown here (they can contain parts of .env values). Run: docker compose config -q"
+    CONF_PASS_FOUND=no; [[ -f "${ESL_CONF}" ]] && grep -q 'name="password"' "${ESL_CONF}" && CONF_PASS_FOUND=yes
+    CONF_PASS_VAL="$(esl_conf_password "${ESL_CONF}")"
+    VARS_XML="${FS_CONF_DIR}/vars.xml"
+    VARS_KEY_FOUND=yes; VARS_KEY="$(vars_xml_value "${VARS_XML}" FS_INTERNAL_KEY)" || VARS_KEY_FOUND=no
+    VARS_URL_FOUND=yes; VARS_URL="$(vars_xml_value "${VARS_XML}" ENRS_API_URL)"    || VARS_URL_FOUND=no
+    compose_compare cc-backend   FS_ESL_PASSWORD  FS_ESL_PASSWORD  "${FS_ESL_PASSWORD}" "event_socket.conf.xml" "${CONF_PASS_VAL}" "${CONF_PASS_FOUND}"
+    compose_compare enrs-backend ESL_PASSWORD     FS_ESL_PASSWORD  "${FS_ESL_PASSWORD}" "event_socket.conf.xml" "${CONF_PASS_VAL}" "${CONF_PASS_FOUND}"
+    compose_compare enrs-backend INTERNAL_API_KEY INTERNAL_API_KEY "${INTERNAL_API_KEY}" "vars.xml FS_INTERNAL_KEY" "${VARS_KEY}" "${VARS_KEY_FOUND}"
+    compose_compare enrs-backend ENRS_API_URL     ENRS_API_URL     "${ENRS_API_URL}"     "vars.xml ENRS_API_URL"    "${VARS_URL}" "${VARS_URL_FOUND}"
+    unset CFG_JSON CONF_PASS_VAL VARS_KEY VARS_URL
+    if [[ ${CFG_CHECKED} -eq 0 ]]; then
+      warn "Could not check what Docker resolves: no ESL password, INTERNAL_API_KEY or ENRS_API_URL found in the docker compose output"
+    elif [[ ${CFG_BAD} -eq 1 ]]; then
+      info "Usual causes: the name is also set in your shell (see the WARN in section 1), or a .env line docker compose reads differently (section 1)."
+      info "Values are compared by sha256 only and are never shown. After fixing: sudo bash scripts/prepare-freeswitch.sh, then docker compose up -d --no-deps cc-backend enrs-backend"
+    fi
+  fi
+fi
+
+# The checks below print host names, paths and URLs read from .env. With a
+# wrong .env line those values can hold text of another setting (for example
+# a password), and the checks would test the wrong values anyway: stop here.
+if [[ ${ENV_CLEAN} -eq 0 ]]; then
+  fail "Stopped after section 2b: fix the .env lines named in section 1 first, then run this check again"
+  print_summary
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -414,21 +546,4 @@ ENRS_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 \
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
-echo ""
-echo -e "${BOLD}══════════════════════════════════════════════════════════${NC}"
-echo -e "${BOLD}   Summary${NC}"
-echo -e "${BOLD}══════════════════════════════════════════════════════════${NC}"
-echo -e "  ${GREEN}PASS${NC}  ${PASS}"
-echo -e "  ${YELLOW}WARN${NC}  ${WARN}"
-echo -e "  ${RED}FAIL${NC}  ${FAIL}"
-echo ""
-
-if [[ ${FAIL} -gt 0 ]]; then
-  echo -e "  ${RED}${BOLD}RESULT: FAILED — address FAIL items before going live${NC}"
-  exit 1
-elif [[ ${WARN} -gt 0 ]]; then
-  echo -e "  ${YELLOW}${BOLD}RESULT: WARNINGS — review WARN items${NC}"
-else
-  echo -e "  ${GREEN}${BOLD}RESULT: ALL VALIDATION CHECKS PASSED${NC}"
-fi
-echo ""
+print_summary

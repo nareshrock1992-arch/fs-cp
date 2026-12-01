@@ -12,8 +12,12 @@
 # and compares sha256 prefixes only. Values are never printed.
 #
 # Pass rule: every value the scripts ACCEPT equals the container value; every
-# case where docker compose changes the value is REFUSED (or, for a shell
-# FS_ESL_PASSWORD, validate WARNs). Each case also has an expected outcome.
+# case where docker compose changes the value is REFUSED (or, for a name set
+# in the shell, prepare + validate WARN). Each case also has an expected
+# outcome. validate-deployment.sh runs with a docker that passes only
+# "compose version/config" to the real docker, so its own compose check is
+# tested too: 4x PASS for accepted cases, FAIL where compose changes a value
+# (ROUND4=0 skips these checks, e.g. for a commit before round 4).
 #
 # Needs: docker with Compose v2+, the image below already on the machine (no
 # pull, no network: network_mode none), bash, sha256sum; node (optional, for
@@ -21,6 +25,7 @@
 #
 # Usage:  bash deploy/scripts/tests/compose-parity.test.sh
 #         PARITY_IMAGE=alpine:3 bash deploy/scripts/tests/compose-parity.test.sh
+#         PARITY_ONLY='shell' bash deploy/scripts/tests/compose-parity.test.sh
 
 set -uo pipefail
 
@@ -64,6 +69,17 @@ STUB="${WORK}/stub-bin"; mkdir -p "${STUB}"
 for t in fs_cli docker docker-compose curl timeout redis-cli psql; do
   printf '#!/usr/bin/env bash\nexit 1\n' > "${STUB}/${t}"; chmod +x "${STUB}/${t}"
 done
+# validate-deployment.sh gets a docker that only passes "compose version" and
+# "compose config" to the real docker (no container is started by validate),
+# so its "what docker compose resolves" check runs against real compose.
+CFGSTUB="${WORK}/stub-cfg"; mkdir -p "${CFGSTUB}"
+{
+  echo '#!/usr/bin/env bash'
+  echo 'case "$1 $2" in'
+  printf '  "compose version"|"compose config") MSYS_NO_PATHCONV=1 exec "%s" "$@" ;;\n' "${DOCKER_BIN}"
+  echo 'esac'
+  echo 'exit 1'
+} > "${CFGSTUB}/docker"; chmod +x "${CFGSTUB}/docker"
 
 SAMPLE_CONF='<configuration name="event_socket.conf" description="Socket Client">
   <settings>
@@ -83,7 +99,17 @@ defaults() {
   mk G_REDIS "$(hex 20)"; mk OTHER "$(hex 24)"
   L_ESL="FS_ESL_PASSWORD=${G_ESL}"; L_KEY="INTERNAL_API_KEY=${G_KEY}"; L_URL="ENRS_API_URL=${G_URL}"
   L_REDIS="REDIS_PASSWORD=${G_REDIS}"; L_CONF="FS_CONF_DIR=@SB@/fsconf"
-  L_PRE=""; L_POST=""; CRLF=0; SHELLPW=""
+  L_PRE=""; L_POST=""; CRLF=0; SHELLPW=""; SHELLKEY=""; SHELLURL=""; L_SERVER="SERVER_NAME=omni.invalid"
+}
+
+# shell_env — the shell-provided names of the case (run in a subshell: unset
+# all three, then export the ones the case sets)
+shell_env() {
+  unset FS_ESL_PASSWORD INTERNAL_API_KEY ENRS_API_URL
+  [[ -n "${SHELLPW}" ]]  && export FS_ESL_PASSWORD="${SHELLPW}"
+  [[ -n "${SHELLKEY}" ]] && export INTERNAL_API_KEY="${SHELLKEY}"
+  [[ -n "${SHELLURL}" ]] && export ENRS_API_URL="${SHELLURL}"
+  return 0
 }
 
 conf_pw()  { grep 'name="password"' "$1/fsconf/autoload_configs/event_socket.conf.xml" | head -1 | sed -E 's/.*value="([^"]*)".*/\1/'; }
@@ -113,6 +139,8 @@ ROWS=0; R_ACC_EQ=0; R_REF=0; R_WARN=0; R_DIFF_REF=0; R_BAD=0
 # run_case ID LABEL EXPECT(accept|refuse|warn) TARGET(ESL|KEY|URL|CONF|REDIS) INTENDED
 run_case() {
   local id="$1" label="$2" expect="$3" target="$4" intended="$5"
+  # PARITY_ONLY=<regex>: run only the cases whose label matches (quick re-check)
+  [[ -z "${PARITY_ONLY:-}" || "${label}" =~ ${PARITY_ONLY} ]] || return 0
   local d="${WORK}/c-${id}" proj="${PREFIX}c${id}" rc_p rc_v outcome
   mkdir -p "${d}/deploy" "${d}/fsconf/autoload_configs"
   cp -r "${SRC_SCRIPTS}" "${d}/deploy/scripts"
@@ -123,7 +151,7 @@ run_case() {
   cp "${d}/fsconf/vars.xml" "${d}/vars.orig"
   {
     [[ -n "${L_PRE}" ]] && printf '%s\n' "${L_PRE}"
-    echo "SERVER_NAME=omni.invalid"
+    printf '%s\n' "${L_SERVER}"
     printf '%s\n' "${L_CONF//@SB@/${d}}"
     echo "FS_SCRIPT_DIR=${d}/fsconf"
     echo "FS_RECORDING_DIR=${d}/fsconf"
@@ -149,26 +177,33 @@ services:
       ENRS_API_URL: \${ENRS_API_URL}
       REDIS_PASSWORD: \${REDIS_PASSWORD}
       FS_CONF_DIR: \${FS_CONF_DIR}
+  # same wiring as deploy/docker-compose.yml, for validate's compose check
+  # (never started: only "docker compose config" reads them)
+  cc-backend:
+    image: ${IMAGE}
+    pull_policy: never
+    network_mode: none
+    environment:
+      FS_ESL_PASSWORD: \${FS_ESL_PASSWORD}
+  enrs-backend:
+    image: ${IMAGE}
+    pull_policy: never
+    network_mode: none
+    environment:
+      ESL_PASSWORD: \${FS_ESL_PASSWORD}
+      INTERNAL_API_KEY: \${INTERNAL_API_KEY}
+      ENRS_API_URL: \${ENRS_API_URL}
 YAML
 
-  # 1. the scripts (stubbed tools; shell FS_ESL_PASSWORD only when the case says so)
-  if [[ -n "${SHELLPW}" ]]; then
-    FS_ESL_PASSWORD="${SHELLPW}" PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/prepare-freeswitch.sh" > "${d}/out-prep.txt" 2>&1; rc_p=$?
-    FS_ESL_PASSWORD="${SHELLPW}" PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/validate-deployment.sh" > "${d}/out-val.txt" 2>&1; rc_v=$?
-  else
-    ( unset FS_ESL_PASSWORD; PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/prepare-freeswitch.sh" ) > "${d}/out-prep.txt" 2>&1; rc_p=$?
-    ( unset FS_ESL_PASSWORD; PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/validate-deployment.sh" ) > "${d}/out-val.txt" 2>&1; rc_v=$?
-  fi
+  # 1. the scripts (stubbed tools; shell-provided names only when the case says
+  #    so). validate's docker passes only "compose version/config" to the real one.
+  ( shell_env; PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/prepare-freeswitch.sh" ) > "${d}/out-prep.txt" 2>&1; rc_p=$?
+  ( shell_env; cd "${d}/deploy" && COMPOSE_PROJECT_NAME="${proj}v" PATH="${CFGSTUB}:${STUB}:${PATH}" bash "${d}/deploy/scripts/validate-deployment.sh" ) > "${d}/out-val.txt" 2>&1; rc_v=$?
 
   # 2 + 3. docker compose config and the real container
   local cfg ctr
-  if [[ -n "${SHELLPW}" ]]; then
-    cfg="$(FS_ESL_PASSWORD="${SHELLPW}" config_hashes "${d}/deploy" "${proj}")"
-    ctr="$(FS_ESL_PASSWORD="${SHELLPW}" container_hashes "${d}/deploy" "${proj}")"
-  else
-    cfg="$(unset FS_ESL_PASSWORD; config_hashes "${d}/deploy" "${proj}")"
-    ctr="$(unset FS_ESL_PASSWORD; container_hashes "${d}/deploy" "${proj}")"
-  fi
+  cfg="$(shell_env; config_hashes "${d}/deploy" "${proj}")"
+  ctr="$(shell_env; container_hashes "${d}/deploy" "${proj}")"
   dc "${d}/deploy" "${proj}" down -v --remove-orphans >/dev/null 2>&1 || true
 
   local cname script_val="" script_sha="-" accepted
@@ -202,12 +237,24 @@ YAML
 
   local verdict="ok" why=""
   local compose_changed=0; [[ "${c_sha}" != "${i_sha}" ]] && compose_changed=1
+  # validate's own check of what docker compose resolves (round 4)
+  local vcmp="none"
+  if grep -q "FAIL.*docker compose gives" "${d}/out-val.txt"; then vcmp="FAIL"
+  elif grep -q "WARN.*Could not check what Docker resolves" "${d}/out-val.txt"; then vcmp="WARN"
+  elif grep -q "PASS.*docker compose gives" "${d}/out-val.txt"; then vcmp="PASS"; fi
   if [[ "${expect}" == warn ]]; then
     outcome="ACCEPTED+WARN"
-    # prepare writes the .env value; the container gets the shell value; validate must WARN
+    # prepare writes the .env value; the container gets the shell value;
+    # prepare + validate must WARN, validate's compose check must FAIL
+    local sname="${cname}" sval cctr="${cname}"
+    case "${target}" in ESL) sval="${SHELLPW}"; cctr=ESL_PASSWORD ;; KEY) sval="${SHELLKEY}" ;; URL) sval="${SHELLURL}" ;; esac
     [[ ${accepted} -eq 1 && "${script_sha}" == "${i_sha}" ]] || { verdict="FAIL"; why+=" prepare-did-not-write-.env-value"; }
-    [[ "$(hget "${ctr}" ESL_PASSWORD)" == "$(sha8 "${SHELLPW}")" ]] || { verdict="FAIL"; why+=" container-not-shell-value"; }
-    grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${d}/out-val.txt" || { verdict="FAIL"; why+=" no-WARN"; }
+    [[ "$(hget "${ctr}" "${cctr}")" == "$(sha8 "${sval}")" ]] || { verdict="FAIL"; why+=" container-not-shell-value"; }
+    grep -q "WARN.*${sname} is set in your shell environment" "${d}/out-val.txt" || { verdict="FAIL"; why+=" no-validate-WARN"; }
+    if [[ "${ROUND4:-1}" -eq 1 ]]; then
+      grep -q "WARN.*${sname} is set in your shell environment" "${d}/out-prep.txt" || { verdict="FAIL"; why+=" no-prepare-WARN"; }
+      [[ "${vcmp}" == FAIL ]] || { verdict="FAIL"; why+=" validate-compose-check-not-FAIL"; }
+    fi
     R_WARN=$((R_WARN+1))
   elif [[ ${accepted} -eq 1 ]]; then
     outcome="ACCEPTED"
@@ -218,6 +265,11 @@ YAML
       [[ "$(hget "${ctr}" ESL_PASSWORD)" == "${c_sha}" ]] || { verdict="FAIL"; why+=" ESL_PASSWORD!=FS_ESL_PASSWORD"; }
       grep -q "PASS.*password matches .env FS_ESL_PASSWORD" "${d}/out-val.txt" || { verdict="FAIL"; why+=" validate-no-match-PASS"; }
     fi
+    # validate: real compose resolves the same values as .env and the files
+    if [[ "${ROUND4:-1}" -eq 1 ]]; then
+      [[ "${vcmp}" == PASS && "$(grep -c "PASS.*docker compose gives" "${d}/out-val.txt")" -eq 4 ]] \
+        || { verdict="FAIL"; why+=" validate-compose-check-not-4xPASS(${vcmp})"; }
+    fi
     [[ "${verdict}" == ok ]] && R_ACC_EQ=$((R_ACC_EQ+1))
   else
     outcome="REFUSED"
@@ -226,15 +278,19 @@ YAML
       [[ "$(conf_pw "${d}")" == "ClueCon" ]] && cmp -s "${d}/vars.orig" "${d}/fsconf/vars.xml" \
         || { verdict="FAIL"; why+=" files-changed-on-refuse"; }
     fi
+    # compose changed an ESL/key/URL value: validate's compose check must say so too
+    if [[ "${ROUND4:-1}" -eq 1 && ${compose_changed} -eq 1 && "${target}" =~ ^(ESL|KEY|URL)$ && "${vcmp}" != FAIL ]]; then
+      verdict="FAIL"; why+=" validate-compose-check-not-FAIL(${vcmp})"
+    fi
     R_REF=$((R_REF+1)); [[ ${compose_changed} -eq 1 ]] && R_DIFF_REF=$((R_DIFF_REF+1))
   fi
   # global rule: compose changed the value but the scripts accepted it
   if [[ "${outcome}" == ACCEPTED && ${compose_changed} -eq 1 && "${script_sha}" != "${c_sha}" ]]; then verdict="FAIL"; why+=" ACCEPTED-BUT-COMPOSE-DIFFERS"; fi
   [[ "${verdict}" == ok ]] || R_BAD=$((R_BAD+1))
   ROWS=$((ROWS+1))
-  say "$(printf '%-3s %-46s %-7s %-14s intended=%s config=%s container=%s script=%s compose-changed=%s %s%s' \
+  say "$(printf '%-3s %-46s %-7s %-14s intended=%s config=%s container=%s script=%s compose-changed=%s validate-compose=%s %s%s' \
     "${id}" "${label}" "${expect}" "${outcome}" "${i_sha}" "${cf_sha:-n/a}" "${c_sha:-none}" "${script_sha}" \
-    "$([[ ${compose_changed} -eq 1 ]] && echo yes || echo no)" "${verdict}" "${why}")"
+    "$([[ ${compose_changed} -eq 1 ]] && echo yes || echo no)" "${vcmp}" "${verdict}" "${why}")"
   if [[ "${verdict}" == ok ]]; then ok "case ${id} ${label}"; else bad "case ${id} ${label}:${why}"; fi
   # container exit / prepare exit for the record (no values)
   say "      prepare exit ${rc_p}, validate exit ${rc_v}, container lines $(printf '%s\n' "${ctr}" | grep -c '=')"
@@ -286,6 +342,28 @@ next; mk RP "$(hex 10)${BS}n$(hex 10)"; L_REDIS="REDIS_PASSWORD=\"${RP}\""; run_
 next; mk RP "$(hex 10)${BS}n$(hex 10)"; L_REDIS="REDIS_PASSWORD=${RP}"; run_case $n "REDIS_PASSWORD backslash, no quotes (validate)" accept REDIS "${RP}"
 next; run_case $n "REDIS_PASSWORD plain hex (validate)" accept REDIS "${G_REDIS}"
 next; mk SHELLPW "$(hex 24)"; run_case $n "FS_ESL_PASSWORD also set in the shell" warn ESL "${G_ESL}"
+# round 4 (review of 6e743b6): strict whole-file .env check, shell overrides
+NB=$'\xc2\xa0'; NL85=$'\xc2\x85'; BOM=$'\xef\xbb\xbf'; CRc=$'\r'
+next; L_SERVER=""; L_POST="SERVER_NAME=\"omni.invalid\" FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-8#1 \"x\" FS_ESL_PASSWORD= same line, last" refuse ESL "${G_ESL}"
+next; L_SERVER=""; L_POST="SERVER_NAME='omni.invalid' FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-8#1 'x' FS_ESL_PASSWORD= same line, last" refuse ESL "${G_ESL}"
+next; mk OKEY "$(hex 32)"; L_SERVER=""; L_POST="SERVER_NAME=\"omni.invalid\" INTERNAL_API_KEY=${OKEY}"; run_case $n "SEC-8#1 \"x\" INTERNAL_API_KEY= same line, last" refuse KEY "${G_KEY}"
+next; mk OKEY "$(hex 32)"; L_SERVER=""; L_POST="SERVER_NAME='omni.invalid' INTERNAL_API_KEY=${OKEY}"; run_case $n "SEC-8#1 'x' INTERNAL_API_KEY= same line, last" refuse KEY "${G_KEY}"
+next; L_SERVER="SERVER_NAME=\"omni.invalid\" FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-8#1 \"x\" FS_ESL_PASSWORD= same line, first" refuse ESL "${G_ESL}"
+next; L_POST="${NB}FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-8#2 no-break space before name" refuse ESL "${G_ESL}"
+next; L_POST="FS_ESL_PASSWORD${NB}=${OTHER}"; run_case $n "SEC-8#2 no-break space before =" refuse ESL "${G_ESL}"
+next; L_POST="${NL85}FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-8#2 C2 85 before name" refuse ESL "${G_ESL}"
+next; L_POST="FS_ESL_PASSWORD${NL85}=${OTHER}"; run_case $n "SEC-8#2 C2 85 before =" refuse ESL "${G_ESL}"
+next; L_PRE='CC_ADMIN_NAME="Platform Admin'; L_POST='FOOTER=end"'; run_case $n "FS-R4/Q8-1 unclosed quote above (whole file)" refuse ESL "${G_ESL}"
+next; L_ESL="CC_ADMIN_NAME=\"Platform Admin"$'\n'"FS_ESL_PASSWORD=${G_ESL}"$'\n'"FOOTER=end\""; run_case $n "FS-R4/Q8-1 unclosed quote around password" refuse ESL "${G_ESL}"
+next; L_PRE=$'TLS_KEY="-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----"'; run_case $n "multi-line quoted PEM-style value" refuse ESL "${G_ESL}"
+next; L_PRE="${BOM}BOM_FIRST=1"; run_case $n "BOM at the start of .env" refuse ESL "${G_ESL}"
+next; L_POST="A_NAME=1${CRc}FS_ESL_PASSWORD=${OTHER}"; run_case $n "lone CR inside a line" refuse ESL "${G_ESL}"
+next; L_POST="FS_ESL_PASSWORD"; run_case $n "bare name line (no =)" refuse ESL "${G_ESL}"
+next; mk SHELLKEY "$(hex 32)"; run_case $n "Q8-2 INTERNAL_API_KEY also set in the shell" warn KEY "${G_KEY}"
+next; SHELLURL="http://127.0.0.1:4999"; run_case $n "Q8-2 ENRS_API_URL also set in the shell" warn URL "${G_URL}"
+next; L_PRE='INITIAL_ADMIN_NAME="System Administrator"'; run_case $n "legit: quoted value with a space elsewhere" accept ESL "${G_ESL}"
+next; L_ESL="FS_ESL_PASSWORD=${G_ESL}   # (REQUIRED — openssl rand -hex 24)"; run_case $n "legit: UTF-8 dash inside a #comment" accept ESL "${G_ESL}"
+next; CRLF=1; L_ESL="FS_ESL_PASSWORD='${G_ESL}' # c"; L_KEY="INTERNAL_API_KEY=\"${G_KEY}\""; run_case $n "legit: CRLF + quotes + comment" accept ESL "${G_ESL}"
 
 # no scratch container left behind
 LEFT="$("${DOCKER_BIN}" ps -a --filter "name=${PREFIX}" --format '{{.Names}}' | grep -c . || true)"
