@@ -348,6 +348,32 @@ If `fs_cli` itself says `Error Connecting [Authentication Error]`, FreeSWITCH
 is running but fs_cli still sends an old password (fs_cli does not read `.env`).
 See `OPERATIONS.md` → "Change FreeSWITCH ESL password", step 3.
 
+### `.env` and Docker check messages (prepare-freeswitch.sh, validate-deployment.sh)
+
+`prepare-freeswitch.sh` takes the ESL password, `INTERNAL_API_KEY` and
+`ENRS_API_URL` from Docker (`docker compose config`, which starts nothing) and
+writes them to FreeSWITCH only when they are exactly the values in `.env`.
+On an **ERROR** it changes nothing; `validate-deployment.sh` shows the same
+problem as **FAIL**. A **WARN** never stops anything. No message shows a value.
+
+| Message (start) | What it means | Fix |
+|---|---|---|
+| `docker compose is not available, so this script cannot check ...` | Docker or the compose plugin is missing | Install Docker with the compose plugin (DEPLOYMENT_GUIDE.md), run again |
+| `'docker compose config' failed in ...` | compose cannot read `docker-compose.yml` or `.env` | `cd deploy && docker compose config -q` shows the problem (it can print parts of `.env` values — do not paste it in tickets) |
+| `docker compose does not pass X to Y` | `docker-compose.yml` was changed and no longer gives that service the setting | Restore the line from the shipped `docker-compose.yml` |
+| `docker compose gives Y an empty X` | the setting is empty for that backend | Set it in `.env` |
+| `... different ESL passwords` | `docker-compose.yml` gives cc-backend and enrs-backend different ESL passwords | Both must use `${FS_ESL_PASSWORD}` (shipped file) |
+| `docker compose gives the backends a different X than this script reads from .env (line N)` | the value Docker uses is not the `.env` value | `unset X` in your shell, and write the line as one plain `X=value` |
+| `has a backslash inside quotes` | compose reads `\` in quotes as an escape, so it can read the next text — even other lines — as part of the value | Remove the backslash (passwords and keys never need one) |
+| `opens a quote that is not closed on the same line` | compose would read the next lines into this value | Close the quote on the same line |
+| `has more text after the closing quote` | compose can read that text as another setting | Only spaces and ` #comment` may follow the closing quote |
+| `has a TAB before #` | for compose TAB + `#` is not a comment: `#...` stays in the value | Use a space before `#` |
+| `has a NUL byte`, `byte order mark (BOM)`, `carriage return (CR) inside the line` | invisible characters from an editor or copy-paste | Save `.env` again as plain UTF-8 text with normal line ends |
+| `is not a plain NAME=value line` | `export`, spaces around `=`, a colon, or a name without `=` | Write `NAME=value` at the start of the line |
+| `is set N times in .env — keep one line` | compose uses the last line silently | Keep one line |
+| `has a space or TAB in its value` / `has spaces or TABs at the end of the line` / `not plain ASCII` / `quote character inside a value without quotes` — as **ERROR** | the name is a secret or a setting the scripts read (FS_*, SERVER_NAME, ports, *PASSWORD*, *SECRET*, *KEY* ...) | Remove the spaces / quote / special character (generate secrets with `openssl rand -hex 24`) |
+| the same texts as **WARN** (for example `INITIAL_ADMIN_NAME has spaces in a value without quotes`, `... not plain ASCII` for a name in Arabic, trailing spaces) | another name; compose reads it as one value | Nothing needed. Tidy-up: quote values with spaces (`INITIAL_ADMIN_NAME="System Administrator"`), remove trailing spaces |
+
 ### Lua scripts not calling backend
 
 ```bash

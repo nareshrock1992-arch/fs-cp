@@ -156,37 +156,76 @@ dotenv_setting_re() {
 # trailing CR and a " #comment" (space(s) then #) removed. Quotes are kept.
 dotenv_raw_value() {
   local file="${1}" name="${2}"
-  grep -E "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null | tail -n 1 \
+  grep -aE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null | tail -n 1 \
     | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*[=:]//; s/\r\$//; s/ +#.*\$//" || true
+}
+
+# dotenv_line_rest FILE NAME
+# The text after "NAME=" (or "NAME:" ...) of the LAST setting line of NAME,
+# with a trailing CR removed. Nothing else is removed. Never printed by the
+# deploy scripts (it is a value).
+dotenv_line_rest() {
+  local file="${1}" name="${2}"
+  grep -aE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null | tail -n 1 \
+    | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*[=:]//; s/\r\$//" || true
 }
 
 # dotenv_value FILE NAME
 # Prints the value of NAME from a .env file, read the way docker compose
-# reads it, so the scripts see the same value the containers get:
-#   - the LAST setting line wins (like docker compose). The scripts refuse a
-#     .env that sets the same name twice, or in any other form than a plain
-#     NAME=value line (see dotenv_duplicate_problem), so in practice there is
-#     exactly one plain line.
+# (v5.4.0, checked) reads the lines the deploy scripts accept:
+#   - the LAST setting line wins (the scripts refuse a name set twice)
 #   - a trailing CR is removed (file saved with Windows CRLF line endings)
-#   - " #comment" (space(s) then #) after the value is removed. A TAB before
-#     # is NOT a comment for docker compose either: the TAB and # stay in the
-#     value (and the password rules then refuse it).
-#   - ONE matching pair of outer quotes ("..." or '...') is removed
-# Any other quote stays in the value (and the ESL password rules then refuse
-# it), so the value written to FreeSWITCH is never silently different from
-# the value docker compose passes to the backends. $ and backslash are
-# checked separately (esl_password_problem, vars_xml_value_problem,
-# dotenv_interpolation_problem).
+#   - value in quotes ("..." or '...'): the text up to the closing quote.
+#     (A backslash inside quotes is refused by dotenv_lint: compose reads it
+#     as an escape.)
+#   - value without quotes: cut at the first " #" (space then #: a comment),
+#     then spaces/TABs at both ends removed. A TAB before # is NOT a comment
+#     for docker compose: the TAB and # stay in the value.
+# prepare-freeswitch.sh also compares this value with what `docker compose
+# config` resolves and refuses on any difference, so a spelling read
+# differently is never written to FreeSWITCH.
 dotenv_value() {
-  local v
-  v="$(dotenv_raw_value "${1}" "${2}")"
-  if (( ${#v} >= 2 )); then
-    if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]] \
-       || [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
-      v="${v:1:${#v}-2}"
+  local v q body
+  v="$(dotenv_line_rest "${1}" "${2}")"
+  q="${v:0:1}"
+  if [[ "${q}" == '"' || "${q}" == "'" ]]; then
+    body="${v:1}"
+    if [[ "${body}" == *"${q}"* ]]; then
+      printf '%s\n' "${body%%"${q}"*}"
+      return 0
     fi
   fi
+  v="${v%% #*}"
+  v="${v#"${v%%[!$' \t']*}"}"
+  v="${v%"${v##*[!$' \t']}"}"
   printf '%s\n' "${v}"
+}
+
+# Names the deploy scripts read from .env, or that carry a secret: their
+# lines must be read the same way by docker compose and the scripts, so the
+# value rules of dotenv_lint are strict for them (refuse). For other names
+# (display names, feature flags ...) a value oddity is only a warning.
+DOTENV_STRICT_NAMES=(SERVER_NAME CC_BACKEND_PORT ENRS_BACKEND_PORT REDIS_PASSWORD \
+                     FS_ESL_PORT FS_ESL_PASSWORD FS_CONF_DIR FS_SCRIPT_DIR \
+                     FS_RECORDING_DIR POSTGRES_ADMIN_USER CC_DB_NAME ENRS_DB_NAME \
+                     CC_ADMIN_PASSWORD CC_API_BASE ENRS_API_BASE \
+                     INTERNAL_API_KEY ENRS_API_URL)
+
+# dotenv_is_strict_name NAME — 0 for DOTENV_STRICT_NAMES and any name with
+# PASSWORD, SECRET or KEY in it.
+dotenv_is_strict_name() {
+  local n
+  [[ "${1}" == *PASSWORD* || "${1}" == *SECRET* || "${1}" == *KEY* ]] && return 0
+  for n in "${DOTENV_STRICT_NAMES[@]}"; do [[ "${n}" == "${1}" ]] && return 0; done
+  return 1
+}
+
+# dotenv_line_hint FILE NAME — "line N" of the last NAME= line, or
+# "no NAME= line" (for messages; never a value).
+dotenv_line_hint() {
+  local n
+  n="$(grep -anE "$(dotenv_setting_re "${2}")" "${1}" 2>/dev/null | tail -n 1 | cut -d: -f1)" || true
+  if [[ -n "${n}" ]]; then echo "line ${n}"; else echo "no ${2}= line"; fi
 }
 
 # dotenv_duplicate_problem FILE NAME...
@@ -205,8 +244,8 @@ dotenv_duplicate_problem() {
   local file="${1}" name n plain rc=0
   shift
   for name in "$@"; do
-    n="$(grep -cE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null)" || true
-    plain="$(grep -cE "^${name}=" "${file}" 2>/dev/null)" || true
+    n="$(grep -acE "$(dotenv_setting_re "${name}")" "${file}" 2>/dev/null)" || true
+    plain="$(grep -acE "^${name}=" "${file}" 2>/dev/null)" || true
     # Two or more plain NAME= lines are reported (with line numbers) by
     # dotenv_lint_problem; here only a repeat that involves another form.
     if (( ${n:-0} > 1 && ${plain:-0} < 2 )); then
@@ -221,96 +260,135 @@ dotenv_duplicate_problem() {
   return "${rc}"
 }
 
-# dotenv_lint_problem FILE
-# Strict check of the WHOLE .env file, so every line means the same thing to
-# docker compose and to these scripts. Every line that is not blank and not a
-# comment (# after optional spaces/TABs) must be exactly
-#     NAME=value
-# NAME: letters, digits, _ (not starting with a digit), at the very start of
-# the line, = right after it. The value is either
-#   - without quotes: no quote characters, no spaces or TABs, or
-#   - ONE quoted string ('...' or "...") that is closed on the same line,
-# optionally followed by spaces and a #comment. Also refused: any byte above
-# 0x7F outside comments (a no-break space looks like a space but is not one
-# for these scripts, while docker compose treats it as one), a byte order mark
-# (BOM), a CR that is not part of a CRLF line end. The same NAME on two lines
-# is refused too. Runs with LC_ALL=C (bytes, the same on every system).
-# Prints one plain message per problem (line number + rule, never a value)
-# and returns 1; prints nothing and returns 0 for a clean file.
-dotenv_lint_problem() (
+# dotenv_lint FILE
+# Check of the WHOLE .env file, so that every line means the same thing to
+# docker compose and to these scripts. Runs with LC_ALL=C (bytes, the same on
+# every system). Prints one line per problem, never a value:
+#   "ERROR <message>"  the file must be fixed (prepare stops, validate FAILs)
+#   "WARN <message>"   worth fixing, but docker compose and the scripts read
+#                      the file the same way (nothing stops)
+# Returns 1 if there is at least one ERROR, 0 otherwise.
+#
+# ERROR for every line (the structure of the file):
+#   - byte order mark (BOM), a NUL byte, a CR that is not part of a CRLF end
+#   - a line that is not blank, not a comment (# after optional spaces/TABs)
+#     and not exactly NAME=value (NAME: letters, digits, _ at the very start
+#     of the line, = right after it; no export, no spaces around =, no colon)
+#   - a quote that is not closed on the same line (docker compose would read
+#     the next lines as part of the value)
+#   - a backslash inside quotes (docker compose reads it as an escape: \" does
+#     not end the value, so the rest of the line or file can become part of
+#     it, and a setting written after it is not seen by the scripts)
+#   - text after the closing quote other than spaces or spaces + #comment
+#   - a TAB before # in a value without quotes (not a comment for compose)
+#   - the same NAME on two lines
+# For DOTENV_STRICT_NAMES and names with PASSWORD/SECRET/KEY (read by the
+# scripts or secrets): ERROR, for any other name: WARN
+#   - spaces or TABs in a value without quotes (also at the start or end)
+#   - a quote character inside a value without quotes
+#   - a byte that is not plain ASCII in the value (non-English text, a
+#     no-break space ...)
+dotenv_lint() (
   export LC_ALL=C
-  local file="${1}" f line n=0 rc=0 name rest q body val tail problem nm
+  local file="${1}" f line n=0 rc=0 name rest q body val tail nm lvl v lead cut
   local -A seen_lines=()
   local order=()
   f="$(basename "${file}")"
   _hb() { [[ "${1}" == *[$'\x80'-$'\xff']* ]]; }
+  _out() {  # LEVEL(E|S) MESSAGE — S = strict for this name: ERROR, else WARN
+    if [[ "${1}" == E ]] || dotenv_is_strict_name "${name}"; then
+      echo "ERROR ${2}"; rc=1
+    else
+      echo "WARN ${2}"
+    fi
+  }
+  if [[ "$(tr -d '\000' < "${file}" | wc -c)" -ne "$(wc -c < "${file}")" ]]; then
+    echo "ERROR ${f} has a NUL byte (an invisible zero character). Save the file again as plain text (UTF-8)"
+    rc=1
+  fi
   while IFS= read -r line || [[ -n "${line}" ]]; do
     n=$((n+1))
     line="${line%$'\r'}"
     if (( n == 1 )) && [[ "${line}" == $'\xef\xbb\xbf'* ]]; then
-      echo "${f} line 1 starts with an invisible byte order mark (BOM). Save the file as UTF-8 without BOM"
+      echo "ERROR ${f} line 1 starts with an invisible byte order mark (BOM). Save the file as UTF-8 without BOM"
       rc=1; continue
     fi
     if [[ "${line}" == *$'\r'* ]]; then
-      echo "${f} line ${n} has a carriage return (CR) inside the line. Save the file with normal line endings"
+      echo "ERROR ${f} line ${n} has a carriage return (CR) inside the line. Save the file with normal line endings"
       rc=1; continue
     fi
     [[ "${line}" =~ ^[[:blank:]]*$ ]] && continue
     [[ "${line}" =~ ^[[:blank:]]*# ]] && continue
     if [[ ! "${line}" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
       if _hb "${line}"; then
-        echo "${f} line ${n} has a character that is not plain ASCII (for example a no-break space). Retype the line with plain characters as NAME=value"
+        echo "ERROR ${f} line ${n} has a character that is not plain ASCII (for example a no-break space). Retype the line with plain characters as NAME=value"
       else
-        echo "${f} line ${n} is not a plain NAME=value line. Start the line with the name, then = and the value (no export, no spaces before the name or around =, no colon)"
+        echo "ERROR ${f} line ${n} is not a plain NAME=value line. Start the line with the name, then = and the value (no export, no spaces before the name or around =, no colon)"
       fi
       rc=1; continue
     fi
     name="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
     [[ -n "${seen_lines[${name}]+x}" ]] || order+=("${name}")
     seen_lines[${name}]+="${seen_lines[${name}]:+, }${n}"
-    problem=""
     case "${rest:0:1}" in
       '"'|"'")
         q="${rest:0:1}"; body="${rest:1}"
         if [[ "${body}" != *"${q}"* ]]; then
-          problem="${name} opens a quote that is not closed on the same line. Keep the value on one line and close the quote (docker compose would read the next lines as part of this value)"
-        else
-          val="${body%%"${q}"*}"; tail="${body#*"${q}"}"
-          if [[ -n "${tail}" && ! "${tail}" =~ ^\ +# ]]; then
-            problem="${name} has more text after the closing quote. Only spaces and a #comment may follow it (docker compose could read that text as another setting)"
-          elif _hb "${val}"; then
-            problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
-          fi
+          _out E "${f} line ${n}: ${name} opens a quote that is not closed on the same line. Keep the value on one line and close the quote (docker compose would read the next lines as part of this value)"
+          continue
+        fi
+        val="${body%%"${q}"*}"; tail="${body#*"${q}"}"
+        if [[ "${val}" == *'\'* ]]; then
+          _out E "${f} line ${n}: ${name} has a backslash inside quotes. Remove the backslash (docker compose reads it as an escape, so it can read the following text, even other lines, as part of this value)"
+        elif [[ -n "${tail}" && ! "${tail}" =~ ^\ *$ && ! "${tail}" =~ ^\ +# ]]; then
+          _out E "${f} line ${n}: ${name} has more text after the closing quote. Only spaces and a #comment may follow it (docker compose could read that text as another setting)"
+        elif _hb "${val}"; then
+          _out S "${f} line ${n}: ${name} has a character that is not plain ASCII in its value (for example a non-English letter or a no-break space)$(dotenv_is_strict_name "${name}" && echo ". Retype it with plain characters" || echo ". docker compose reads it as written; check the value is what you meant")"
         fi
         ;;
       *)
-        if [[ "${rest}" =~ ^([^[:space:]]*)(\ +#.*)?$ ]]; then
-          val="${BASH_REMATCH[1]}"
-          if [[ "${val}" == *[\"\']* ]]; then
-            problem="${name} has a quote character that is not allowed inside a value. Put the whole value in one pair of quotes, or remove the quote"
-          elif _hb "${val}"; then
-            problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
+        if [[ "${rest}" == *$'\t#'* ]]; then
+          _out E "${f} line ${n}: ${name} has a TAB before #. docker compose does not read TAB + # as a comment (the # and the text after it stay in the value). Use a space before #, or remove the comment"
+          continue
+        fi
+        cut="${rest%% #*}"            # value part (before a " #comment")
+        lead="${cut%%[!$' \t']*}"     # spaces/TABs at the start
+        v="${cut#"${lead}"}"
+        if [[ "${v}" == *[\"\']* ]]; then
+          _out S "${f} line ${n}: ${name} has a quote character inside a value without quotes. Put the whole value in one pair of quotes, or remove the quote"
+        elif _hb "${v}"; then
+          _out S "${f} line ${n}: ${name} has a character that is not plain ASCII in its value (for example a non-English letter or a no-break space)$(dotenv_is_strict_name "${name}" && echo ". Retype it with plain characters" || echo ". docker compose reads it as written; to be safe put the whole value in one pair of quotes")"
+        elif [[ "${cut}" == "${rest}" && "${rest}" =~ [$' \t']$ ]]; then
+          _out S "${f} line ${n}: ${name} has spaces or TABs at the end of the line. Remove them$(dotenv_is_strict_name "${name}" || echo " (docker compose ignores them)")"
+        elif [[ -n "${v//[$' \t']/}" ]] && [[ -n "${lead}" || "${v%"${v##*[! ]}"}" == *[$' \t']* ]]; then
+          # (an empty value followed by spaces and a #comment is fine; spaces
+          # before " #comment" are fine, a TAB there is not)
+          if dotenv_is_strict_name "${name}"; then
+            _out S "${f} line ${n}: ${name} has a space or TAB in its value. Remove it (only spaces and a #comment may follow a value)"
+          else
+            _out S "${f} line ${n}: ${name} has spaces in a value without quotes. docker compose reads it as one value; to be safe put the whole value in one pair of quotes, for example ${name}=\"...\""
           fi
-        elif _hb "${rest%%[[:space:]]#*}"; then
-          problem="${name} has a character that is not plain ASCII in its value (for example a no-break space). Retype it with plain characters"
-        else
-          problem="${name} has a space or TAB, a character that is not allowed in a value without quotes. Put the whole value in one pair of quotes (only spaces and a #comment may follow a value)"
         fi
         ;;
     esac
-    if [[ -n "${problem}" ]]; then
-      echo "${f} line ${n}: ${problem}"
-      rc=1
-    fi
   done < "${file}"
   for nm in "${order[@]}"; do
     if [[ "${seen_lines[${nm}]}" == *,* ]]; then
-      echo "${nm} is set $(( $(tr -cd ',' <<< "${seen_lines[${nm}]}" | wc -c) + 1 )) times in ${f} — keep one line (lines ${seen_lines[${nm}]})"
+      echo "ERROR ${nm} is set $(( $(tr -cd ',' <<< "${seen_lines[${nm}]}" | wc -c) + 1 )) times in ${f} — keep one line (lines ${seen_lines[${nm}]})"
       rc=1
     fi
   done
   return "${rc}"
 )
+
+# dotenv_lint_problem FILE — only the ERROR messages of dotenv_lint (without
+# the "ERROR " tag). Returns 1 if there is one.
+dotenv_lint_problem() {
+  local out rc=0
+  out="$(dotenv_lint "${1}")" || rc=1
+  printf '%s\n' "${out}" | sed -n 's/^ERROR //p'
+  return "${rc}"
+}
 
 # compose_env_value SERVICE NAME   (reads `docker compose config --format json` on stdin)
 # Prints the value docker compose gives NAME in SERVICE's environment, as the

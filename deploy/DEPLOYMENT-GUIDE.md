@@ -267,6 +267,7 @@ sudo bash scripts/prepare-freeswitch.sh
 ```
 
 This script:
+- Asks Docker (`docker compose config`, starts nothing) which ESL password, `INTERNAL_API_KEY` and `ENRS_API_URL` the backends get, and stops without changing anything if they differ from `.env` (needs Docker with the compose plugin)
 - Updates `event_socket.conf.xml` with `FS_ESL_PASSWORD` from `.env`
 - Writes `FS_INTERNAL_KEY` and `ENRS_API_URL` into FreeSWITCH `vars.xml`
 - Reloads FreeSWITCH configuration if it is running
@@ -976,6 +977,8 @@ docker compose logs -f enrs-backend cc-backend
 ```
 
 Wait for "all migrations complete" in the logs before considering the upgrade done.
+
+> After pulling, run `bash scripts/validate-deployment.sh` (and `sudo bash scripts/prepare-freeswitch.sh` if it reports an ESL / vars.xml difference); quote `.env` values that contain spaces, e.g. `INITIAL_ADMIN_NAME="System Administrator"` — messages: `TROUBLESHOOTING.md` → ".env and Docker check messages".
 
 ---
 

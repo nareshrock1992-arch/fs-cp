@@ -3,8 +3,12 @@
 # Apply Omni Platform integration settings to FreeSWITCH configuration.
 #
 # What this script does:
-#   1. Updates event_socket.conf.xml with FS_ESL_PASSWORD from .env
-#   2. Writes FS_INTERNAL_KEY and ENRS_API_URL into vars.xml
+#   0. Checks .env and asks docker compose (`docker compose config`, starts
+#      nothing) which ESL password, INTERNAL_API_KEY and ENRS_API_URL it gives
+#      cc-backend / enrs-backend. They must be equal to the .env values, or
+#      nothing is written (needs Docker with the compose plugin).
+#   1. Updates event_socket.conf.xml with that ESL password (FS_ESL_PASSWORD)
+#   2. Writes that key (FS_INTERNAL_KEY) and ENRS_API_URL into vars.xml
 #   3. Reloads FreeSWITCH config if the process is running
 #
 # All edits are backed up before modification (.bak.YYYYMMDDHHMMSS suffix).
@@ -61,6 +65,21 @@ SHELL_SET_NAMES=()
 [[ -n "${INTERNAL_API_KEY+yes}" ]] && SHELL_SET_NAMES+=(INTERNAL_API_KEY)
 [[ -n "${ENRS_API_URL+yes}" ]]     && SHELL_SET_NAMES+=(ENRS_API_URL)
 
+# Docker is the source of truth: ask docker compose which ESL password,
+# INTERNAL_API_KEY and ENRS_API_URL it gives the backends. Asked NOW, before
+# this script sets FS_ESL_PASSWORD ... of its own (an exported shell variable
+# would otherwise be replaced by the .env value). `docker compose config`
+# starts no container. Its output stays in memory (never printed, never in a
+# file, never on a command line); its stderr is not shown (warnings can echo
+# text that follows a $ in a value).
+COMPOSE=""
+if docker compose version &>/dev/null; then COMPOSE="docker compose"
+elif docker-compose version &>/dev/null; then COMPOSE="docker-compose"; fi
+CFG_JSON=""; CFG_RC=1
+if [[ -n "${COMPOSE}" ]]; then
+  CFG_JSON="$(cd "${DEPLOY_DIR}" && ${COMPOSE} config --format json 2>/dev/null)" && CFG_RC=0 || CFG_RC=$?
+fi
+
 FS_CONF_DIR=$(parse_var FS_CONF_DIR)
 FS_ESL_PASSWORD=$(parse_var FS_ESL_PASSWORD)
 INTERNAL_API_KEY=$(parse_var INTERNAL_API_KEY)
@@ -76,17 +95,19 @@ for SHELL_NAME in "${SHELL_SET_NAMES[@]}"; do
   warn "  Run: unset ${SHELL_NAME}   before docker compose up"
 done
 
-# The whole .env must be plain NAME=value lines (one line per name, no
-# multi-line or half-quoted values, plain ASCII), so docker compose and this
-# script read the same values. Every problem is listed; the script stops below,
-# before anything is written.
+# The whole .env must be plain NAME=value lines (one line per name, quotes
+# closed on the same line, no backslash in quotes ...), so docker compose and
+# this script read the same lines (dotenv_lint in lib/esl-password.sh). Every
+# ERROR is listed; the script stops below, before anything is written. A WARN
+# (for example spaces without quotes in a display name) does not stop it.
 ENV_LINT_BAD=0
-if ! LINT_PROBLEM="$(dotenv_lint_problem "${ENV_FILE}")"; then
-  ENV_LINT_BAD=1
-  while IFS= read -r LINT_LINE; do
-    [[ -n "${LINT_LINE}" ]] && echo -e "${RED}  ERROR${NC} ${LINT_LINE}" >&2
-  done <<< "${LINT_PROBLEM}"
-fi
+LINT_OUT="$(dotenv_lint "${ENV_FILE}")" || ENV_LINT_BAD=1
+while IFS= read -r LINT_LINE; do
+  case "${LINT_LINE}" in
+    "ERROR "*) echo -e "${RED}  ERROR${NC} ${LINT_LINE#ERROR }" >&2 ;;
+    "WARN "*)  warn "${LINT_LINE#WARN }" ;;
+  esac
+done <<< "${LINT_OUT}"
 
 # Each name only once, as a plain NAME=value line: docker compose silently uses
 # the LAST line (and also reads "export NAME=", " NAME = v", "NAME: v"), so two
@@ -125,6 +146,46 @@ fi
 # value can hold text of another setting (for example a password).
 [[ "${ENV_LINT_BAD}" -eq 0 ]] \
   || die "${ENV_FILE} has lines docker compose may read differently (listed above). Nothing was changed.\n       Fix those lines, then run this script again."
+
+# What docker compose gives the backends must be exactly what this script
+# read from .env: the two ESL passwords (cc-backend, enrs-backend), the
+# internal key and the FS-ENRS URL. Any difference (a .env spelling compose
+# reads differently, a value set in the shell, an edited docker-compose.yml)
+# stops the script before anything is written. Compared in memory; no value
+# is ever printed.
+COMPOSE_FIX="Nothing was changed. Check it with: cd ${DEPLOY_DIR} && docker compose config -q"
+[[ -n "${COMPOSE}" ]] \
+  || die "docker compose is not available, so this script cannot check which ESL password, INTERNAL_API_KEY and ENRS_API_URL the backends get. Nothing was changed.\n       Install Docker with the compose plugin (see DEPLOYMENT_GUIDE.md), then run this script again."
+[[ ${CFG_RC} -eq 0 && -n "${CFG_JSON}" ]] \
+  || die "'docker compose config' failed in ${DEPLOY_DIR}, so this script cannot check which ESL password, INTERNAL_API_KEY and ENRS_API_URL the backends get (its messages are not shown: they can contain parts of .env values).\n       ${COMPOSE_FIX}"
+compose_value() {  # VAR SERVICE KEY — sets VAR to the compose value (in memory)
+  local _v
+  _v="$(printf '%s\n' "${CFG_JSON}" | compose_env_value "${2}" "${3}")" \
+    || die "docker compose does not pass ${3} to ${2} (docker-compose.yml was changed?), so this script cannot check it.\n       ${COMPOSE_FIX}"
+  [[ -n "${_v}" ]] \
+    || die "docker compose gives ${2} an empty ${3}. Nothing was changed.\n       Set it in ${ENV_FILE}, then run this script again."
+  printf -v "${1}" '%s' "${_v}"
+}
+compose_value C_CC_ESL   cc-backend   FS_ESL_PASSWORD
+compose_value C_ENRS_ESL enrs-backend ESL_PASSWORD
+compose_value C_KEY      enrs-backend INTERNAL_API_KEY
+compose_value C_URL      enrs-backend ENRS_API_URL
+CFG_JSON=""
+[[ "${C_CC_ESL}" == "${C_ENRS_ESL}" ]] \
+  || die "docker compose gives cc-backend (FS_ESL_PASSWORD) and enrs-backend (ESL_PASSWORD) different ESL passwords (docker-compose.yml was changed?). FreeSWITCH can have only one.\n       ${COMPOSE_FIX}"
+compose_same() {  # NAME ENV_VALUE COMPOSE_VALUE
+  [[ "${2}" == "${3}" ]] && return 0
+  die "docker compose gives the backends a different ${1} than this script reads from ${ENV_FILE} ($(dotenv_line_hint "${ENV_FILE}" "${1}")). Values are not shown. Nothing was changed.\n       Usual causes: ${1} is also set in the shell that runs docker compose (run: unset ${1}), or that .env line is written in a way docker compose reads differently.\n       Write it as one plain ${1}=value line, then run this script again."
+}
+compose_same FS_ESL_PASSWORD  "${FS_ESL_PASSWORD}"  "${C_CC_ESL}"
+compose_same INTERNAL_API_KEY "${INTERNAL_API_KEY}" "${C_KEY}"
+compose_same ENRS_API_URL     "${ENRS_API_URL}"     "${C_URL}"
+# From here on the values written are the ones docker compose gives the
+# backends (equal to the .env values, checked above).
+FS_ESL_PASSWORD="${C_CC_ESL}"; INTERNAL_API_KEY="${C_KEY}"; ENRS_API_URL="${C_URL}"
+unset C_CC_ESL C_ENRS_ESL C_KEY C_URL
+success "docker compose gives cc-backend and enrs-backend the same ESL password, INTERNAL_API_KEY and ENRS_API_URL as ${ENV_FILE}"
+
 [[ -d "${FS_CONF_DIR}" ]] \
   || die "FS_CONF_DIR does not exist: ${FS_CONF_DIR}\n       Run prepare-directories.sh first."
 
@@ -187,18 +248,41 @@ BACKUP="${VARS_XML}.bak.$(date +%Y%m%d%H%M%S)"
 cp "${VARS_XML}" "${BACKUP}"
 info "Backup: ${BACKUP}"
 
+# write_var FILE NAME VALUE
+# Same edit as before (the old sed lines), done in bash so the value (the
+# internal key) never appears on a command line (`ps`, /proc/*/cmdline):
+#   - a line with name="NAME" data="..."  -> every such data value replaced
+#   - otherwise: a <X-PRE-PROCESS cmd="set" data="NAME=VALUE"/> line is added
+#     before </include>
+# The file keeps its owner and mode (content rewritten in place).
 write_var() {
   local FILE="$1" NAME="$2" VALUE="$3"
-  local ESCAPED_VALUE
-  ESCAPED_VALUE=$(printf '%s\n' "${VALUE}" | sed 's/[[\.*^$()+?{|]/\\&/g')
-
-  if grep -q "\"${NAME}\"" "${FILE}" 2>/dev/null; then
-    # Update existing data= attribute
-    sed -i "s|name=\"${NAME}\" data=\"[^\"]*\"|name=\"${NAME}\" data=\"${ESCAPED_VALUE}\"|g" "${FILE}"
+  local mode tmp line nl out pre after key
+  key="name=\"${NAME}\" data=\""
+  if grep -q "\"${NAME}\"" "${FILE}" 2>/dev/null; then mode=update; else mode=append; fi
+  tmp="$(mktemp "${FILE}.tmp.XXXXXX")"
+  while true; do
+    if IFS= read -r line; then nl=$'\n'; elif [[ -n "${line}" ]]; then nl=""; else break; fi
+    if [[ "${mode}" == update ]]; then
+      out=""
+      while [[ "${line}" == *"${key}"* ]]; do
+        pre="${line%%"${key}"*}"; after="${line#*"${key}"}"
+        [[ "${after}" == *'"'* ]] || break
+        out+="${pre}${key}${VALUE}\""; line="${after#*\"}"
+      done
+      line="${out}${line}"
+    elif [[ "${line}" == *'</include>'* ]]; then
+      pre="${line%%"</include>"*}"; after="${line#*"</include>"}"
+      line="${pre}  <X-PRE-PROCESS cmd=\"set\" data=\"${NAME}=${VALUE}\"/>"$'\n'"</include>${after}"
+    fi
+    printf '%s%s' "${line}" "${nl}"
+    [[ -n "${nl}" ]] || break
+  done < "${FILE}" > "${tmp}"
+  cat "${tmp}" > "${FILE}"
+  rm -f "${tmp}"
+  if [[ "${mode}" == update ]]; then
     success "Updated: \$\${${NAME}}"
   else
-    # Append before </include>
-    sed -i "s|</include>|  <X-PRE-PROCESS cmd=\"set\" data=\"${NAME}=${ESCAPED_VALUE}\"/>\n</include>|" "${FILE}"
     success "Added:   \$\${${NAME}}"
   fi
 }

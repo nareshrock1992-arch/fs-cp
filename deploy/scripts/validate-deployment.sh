@@ -81,12 +81,9 @@ if [[ ${COMPOSE_OK} -eq 1 ]]; then
   CFG_WARN_N="$(${COMPOSE} config --format json 2>&1 >/dev/null | grep -c . || true)"
 fi
 
-# Every name this script reads from .env (checked for duplicate lines below).
-ENV_NAMES_READ=(SERVER_NAME CC_BACKEND_PORT ENRS_BACKEND_PORT REDIS_PASSWORD \
-                FS_ESL_PORT FS_ESL_PASSWORD FS_CONF_DIR FS_SCRIPT_DIR \
-                FS_RECORDING_DIR POSTGRES_ADMIN_USER CC_DB_NAME ENRS_DB_NAME \
-                CC_ADMIN_PASSWORD CC_API_BASE ENRS_API_BASE \
-                INTERNAL_API_KEY ENRS_API_URL)
+# Every name this script reads from .env (checked for duplicate lines below;
+# the .env value rules are strict for them: DOTENV_STRICT_NAMES in the lib).
+ENV_NAMES_READ=("${DOTENV_STRICT_NAMES[@]}")
 
 SERVER_NAME=$(parse_var SERVER_NAME)
 CC_BACKEND_PORT=$(parse_var CC_BACKEND_PORT)
@@ -127,7 +124,11 @@ step "1. .env Parsing"
 # " NAME = v", "NAME: v") counts. Docker compose silently uses the LAST line.
 # Checked first: when a line is wrong, a value read from it can contain the
 # text of another setting (for example a password), so no value is shown then.
-LINT_OK=1; LINT_PROBLEM="$(dotenv_lint_problem "${ENV_FILE}")" || LINT_OK=0
+# A lint WARN (for example spaces without quotes in a display name, which
+# docker compose reads as one value) is reported and does not stop anything.
+LINT_OK=1; LINT_OUT="$(dotenv_lint "${ENV_FILE}")" || LINT_OK=0
+LINT_PROBLEM="$(printf '%s\n' "${LINT_OUT}" | sed -n 's/^ERROR //p')"
+LINT_WARNINGS="$(printf '%s\n' "${LINT_OUT}" | sed -n 's/^WARN //p')"
 DUP_OK=1; DUP_PROBLEM="$(dotenv_duplicate_problem "${ENV_FILE}" "${ENV_NAMES_READ[@]}")" || DUP_OK=0
 ENV_CLEAN=1; [[ ${LINT_OK} -eq 1 && ${DUP_OK} -eq 1 ]] || ENV_CLEAN=0
 
@@ -164,6 +165,9 @@ else
     [[ -n "${DUP_LINE}" ]] && fail "${DUP_LINE}"
   done <<< "${LINT_PROBLEM}"$'\n'"${DUP_PROBLEM}"
 fi
+while IFS= read -r LINT_LINE; do
+  [[ -n "${LINT_LINE}" ]] && warn "${LINT_LINE}"
+done <<< "${LINT_WARNINGS}"
 
 # $ (and backslash inside double quotes) are changed by docker compose, so this
 # check and the containers would see different values. FS_ESL_PASSWORD is

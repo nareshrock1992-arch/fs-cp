@@ -6,7 +6,9 @@
 # deploy/docker-compose.yml (ESL_PASSWORD/FS_ESL_PASSWORD: ${FS_ESL_PASSWORD},
 # INTERNAL_API_KEY, ENRS_API_URL, REDIS_PASSWORD, FS_CONF_DIR). Then:
 #   1. runs prepare-freeswitch.sh and validate-deployment.sh (copies, stub
-#      fs_cli/docker/curl/... on their PATH, so they touch nothing real)
+#      fs_cli/curl/... on their PATH, so they touch nothing real; their docker
+#      passes only "compose version/config" to the real one — round 5:
+#      prepare takes the values from docker compose itself)
 #   2. docker compose config --format json   (value docker compose computes)
 #   3. docker compose run --rm  (value the CONTAINER really gets)
 # and compares sha256 prefixes only. Values are never printed.
@@ -99,7 +101,7 @@ defaults() {
   mk G_REDIS "$(hex 20)"; mk OTHER "$(hex 24)"
   L_ESL="FS_ESL_PASSWORD=${G_ESL}"; L_KEY="INTERNAL_API_KEY=${G_KEY}"; L_URL="ENRS_API_URL=${G_URL}"
   L_REDIS="REDIS_PASSWORD=${G_REDIS}"; L_CONF="FS_CONF_DIR=@SB@/fsconf"
-  L_PRE=""; L_POST=""; CRLF=0; SHELLPW=""; SHELLKEY=""; SHELLURL=""; L_SERVER="SERVER_NAME=omni.invalid"
+  L_PRE=""; L_POST=""; CRLF=0; L_NUL=""; HIST_SRC=""; SHELLPW=""; SHELLKEY=""; SHELLURL=""; L_SERVER="SERVER_NAME=omni.invalid"
 }
 
 # shell_env — the shell-provided names of the case (run in a subshell: unset
@@ -134,6 +136,37 @@ config_hashes() {
 }
 hget() { printf '%s\n' "$1" | grep "^$2=" | head -1 | cut -d= -f2; }
 
+# hist_fill SRC DST CASEDIR — a shipped deploy/.env.example, filled like an
+# install would: FS_ESL_PASSWORD / INTERNAL_API_KEY / REDIS_PASSWORD = the
+# case values, FS_* folders = the case folder, other CHANGE_ME / REPLACE_WITH
+# placeholders = random values; names prepare/validate need are added when an
+# old version has no such line. Everything else (comments, unquoted values
+# with spaces ...) stays as shipped.
+hist_fill() {
+  local line nm rest tok suf v seen=" " r
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      nm="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"; seen+="${nm} "
+      tok="${rest%%[ $'\t']*}"; suf="${rest:${#tok}}"; v=""
+      case "${nm}" in
+        FS_ESL_PASSWORD)  v="${G_ESL}" ;;
+        INTERNAL_API_KEY) v="${G_KEY}" ;;
+        REDIS_PASSWORD)   v="${G_REDIS}" ;;
+        FS_CONF_DIR|FS_SCRIPT_DIR|FS_RECORDING_DIR) v="$3/fsconf" ;;
+        *) if [[ "${tok}" == *CHANGE_ME* || "${tok}" == *REPLACE_WITH* ]]; then mk r "$(hex 20)"; v="${r}"; fi ;;
+      esac
+      [[ -n "${v}" ]] && line="${nm}=${v}${suf}"
+    fi
+    printf '%s\n' "${line}"
+  done < "$1" > "$2"
+  [[ "${seen}" == *" FS_CONF_DIR "* ]]      || printf 'FS_CONF_DIR=%s/fsconf\n' "$3" >> "$2"
+  [[ "${seen}" == *" FS_ESL_PASSWORD "* ]]  || printf 'FS_ESL_PASSWORD=%s\n' "${G_ESL}" >> "$2"
+  [[ "${seen}" == *" INTERNAL_API_KEY "* ]] || printf 'INTERNAL_API_KEY=%s\n' "${G_KEY}" >> "$2"
+  [[ "${seen}" == *" ENRS_API_URL "* ]]     || printf 'ENRS_API_URL=%s\n' "${G_URL}" >> "$2"
+  return 0
+}
+
 ROWS=0; R_ACC_EQ=0; R_REF=0; R_WARN=0; R_DIFF_REF=0; R_BAD=0
 
 # run_case ID LABEL EXPECT(accept|refuse|warn) TARGET(ESL|KEY|URL|CONF|REDIS) INTENDED
@@ -163,6 +196,13 @@ run_case() {
     echo "CC_BACKEND_PORT=4000"
     [[ -n "${L_POST}" ]] && printf '%s\n' "${L_POST}"
   } > "${d}/deploy/.env"
+  # round 5: a shipped .env.example version (filled) instead of the lines above
+  [[ -n "${HIST_SRC}" ]] && hist_fill "${HIST_SRC}" "${d}/deploy/.env" "${d}"
+  # round 5: a NUL byte (bash variables cannot hold one)
+  case "${L_NUL}" in
+    value)   { printf 'NUL_NOTE=ab'; printf '\000'; printf 'cd\n'; } >> "${d}/deploy/.env" ;;
+    comment) { printf '# '; printf '\000'; printf ' FS_ESL_PASSWORD=%s\n' "${OTHER}"; } >> "${d}/deploy/.env" ;;
+  esac
   [[ "${CRLF}" -eq 1 ]] && sed -i 's/$/\r/' "${d}/deploy/.env"
   cat > "${d}/deploy/compose.yml" <<YAML
 services:
@@ -197,7 +237,7 @@ YAML
 
   # 1. the scripts (stubbed tools; shell-provided names only when the case says
   #    so). validate's docker passes only "compose version/config" to the real one.
-  ( shell_env; PATH="${STUB}:${PATH}" bash "${d}/deploy/scripts/prepare-freeswitch.sh" ) > "${d}/out-prep.txt" 2>&1; rc_p=$?
+  ( shell_env; PATH="${CFGSTUB}:${STUB}:${PATH}" bash "${d}/deploy/scripts/prepare-freeswitch.sh" ) > "${d}/out-prep.txt" 2>&1; rc_p=$?
   ( shell_env; cd "${d}/deploy" && COMPOSE_PROJECT_NAME="${proj}v" PATH="${CFGSTUB}:${STUB}:${PATH}" bash "${d}/deploy/scripts/validate-deployment.sh" ) > "${d}/out-val.txt" 2>&1; rc_v=$?
 
   # 2 + 3. docker compose config and the real container
@@ -243,12 +283,21 @@ YAML
   elif grep -q "WARN.*Could not check what Docker resolves" "${d}/out-val.txt"; then vcmp="WARN"
   elif grep -q "PASS.*docker compose gives" "${d}/out-val.txt"; then vcmp="PASS"; fi
   if [[ "${expect}" == warn ]]; then
-    outcome="ACCEPTED+WARN"
-    # prepare writes the .env value; the container gets the shell value;
-    # prepare + validate must WARN, validate's compose check must FAIL
+    # the container gets the shell value; prepare + validate must WARN,
+    # validate's compose check must FAIL. Round 5 (ROUND5=1, default):
+    # prepare REFUSES (docker compose differs from .env), nothing written.
+    # Before round 5 (ROUND5=0): prepare wrote the .env value.
     local sname="${cname}" sval cctr="${cname}"
     case "${target}" in ESL) sval="${SHELLPW}"; cctr=ESL_PASSWORD ;; KEY) sval="${SHELLKEY}" ;; URL) sval="${SHELLURL}" ;; esac
-    [[ ${accepted} -eq 1 && "${script_sha}" == "${i_sha}" ]] || { verdict="FAIL"; why+=" prepare-did-not-write-.env-value"; }
+    if [[ "${ROUND5:-1}" -eq 1 ]]; then
+      outcome="REFUSED+WARN"
+      [[ ${accepted} -eq 0 && "$(conf_pw "${d}")" == "ClueCon" ]] && cmp -s "${d}/vars.orig" "${d}/fsconf/vars.xml" \
+        || { verdict="FAIL"; why+=" prepare-not-refused-or-files-changed"; }
+      grep -q "different ${sname} than this script reads" "${d}/out-prep.txt" || { verdict="FAIL"; why+=" no-prepare-compose-differs-message"; }
+    else
+      outcome="ACCEPTED+WARN"
+      [[ ${accepted} -eq 1 && "${script_sha}" == "${i_sha}" ]] || { verdict="FAIL"; why+=" prepare-did-not-write-.env-value"; }
+    fi
     [[ "$(hget "${ctr}" "${cctr}")" == "$(sha8 "${sval}")" ]] || { verdict="FAIL"; why+=" container-not-shell-value"; }
     grep -q "WARN.*${sname} is set in your shell environment" "${d}/out-val.txt" || { verdict="FAIL"; why+=" no-validate-WARN"; }
     if [[ "${ROUND4:-1}" -eq 1 ]]; then
@@ -364,6 +413,37 @@ next; SHELLURL="http://127.0.0.1:4999"; run_case $n "Q8-2 ENRS_API_URL also set 
 next; L_PRE='INITIAL_ADMIN_NAME="System Administrator"'; run_case $n "legit: quoted value with a space elsewhere" accept ESL "${G_ESL}"
 next; L_ESL="FS_ESL_PASSWORD=${G_ESL}   # (REQUIRED — openssl rand -hex 24)"; run_case $n "legit: UTF-8 dash inside a #comment" accept ESL "${G_ESL}"
 next; CRLF=1; L_ESL="FS_ESL_PASSWORD='${G_ESL}' # c"; L_KEY="INTERNAL_API_KEY=\"${G_KEY}\""; run_case $n "legit: CRLF + quotes + comment" accept ESL "${G_ESL}"
+# round 5 (review of b5f8617): backslash inside quotes (SEC-9, FS-R5), NUL,
+# " #" inside quotes, tiered lint (WARN for other names), every shipped
+# .env.example. prepare now asks real docker compose (config) itself.
+next; L_SERVER=""; L_PRE="SERVER_NAME=\"x${BS}\" #\" FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-9 c1 \"x\\\" #\" FS_ESL_PASSWORD= above" refuse ESL "${G_ESL}"
+next; L_SERVER=""; L_POST="SERVER_NAME=\"x${BS}\" #\" FS_ESL_PASSWORD=${OTHER}"; run_case $n "SEC-9 c2 \"x\\\" #\" FS_ESL_PASSWORD= below" refuse ESL "${G_ESL}"
+next; mk OKEY "$(hex 32)"; L_SERVER=""; L_POST="SERVER_NAME='x${BS}' #' INTERNAL_API_KEY=${OKEY}"; run_case $n "SEC-9 c3 'x\\' #' INTERNAL_API_KEY=" refuse KEY "${G_KEY}"
+next; L_SERVER=""; L_POST="SERVER_NAME='x${BS}' #"$'\n'"FS_ESL_PASSWORD=${OTHER}"$'\n'"# '"; run_case $n "SEC-9 c4 'x\\' # multi-line + 2nd password" refuse ESL "${G_ESL}"
+next; L_PRE="FS_NOTE=\"abc${BS}\""; L_POST='# end "'; run_case $n "FS-R5 FS_NOTE=\"abc\\\" above, # end \" below" refuse ESL "${G_ESL}"
+next; L_PRE="FS_NOTE='abc${BS}'"; L_POST="# end '"; run_case $n "FS-R5 single-quote variant" refuse ESL "${G_ESL}"
+next; L_PRE="FS_NOTE=\"abc${BS}\""; L_POST='# end "'; L_KEY="INTERNAL_API_KEY=${G_KEY}"; run_case $n "FS-R5 variant, key target" refuse KEY "${G_KEY}"
+next; L_NUL=value; run_case $n "NUL byte inside another value" refuse ESL "${G_ESL}"
+next; L_NUL=comment; run_case $n "NUL byte in a comment line + password" refuse ESL "${G_ESL}"
+next; L_PRE='CC_ADMIN_NAME="Ops #1 team"'; run_case $n "legit: \" #\" inside quotes (other name)" accept ESL "${G_ESL}"
+next; L_ESL="FS_ESL_PASSWORD=\"${G_ESL} #x\""; run_case $n "\" #\" inside quotes in the password" refuse ESL "${G_ESL} #x"
+next; L_PRE=$'INITIAL_ADMIN_NAME="\xd9\x85\xd8\xaf\xd9\x8a\xd8\xb1 \xd8\xa7\xd9\x84\xd9\x86\xd8\xb8\xd8\xa7\xd9\x85"'; run_case $n "legit: Arabic quoted display name (WARN)" accept ESL "${G_ESL}"
+next; L_PRE=$'CC_ADMIN_NAME=\'Jos\xc3\xa9 M\xc3\xbcller\''; run_case $n "legit: accented quoted name (WARN)" accept ESL "${G_ESL}"
+next; L_PRE='INITIAL_ADMIN_NAME=System Administrator'; run_case $n "legit: unquoted name with a space (WARN)" accept ESL "${G_ESL}"
+next; L_PRE='SITE_LABEL=Main office   '; run_case $n "legit: trailing spaces on another name (WARN)" accept ESL "${G_ESL}"
+next; L_ESL="FS_ESL_PASSWORD=${G_ESL}   "; run_case $n "trailing spaces on the password (strict)" refuse ESL "${G_ESL}"
+# every shipped deploy/.env.example (git log --all), or KF34_ENV_HISTORY/<commit>.env
+HISTD="${WORK}/env-history"; mkdir -p "${HISTD}"
+if [[ -n "${KF34_ENV_HISTORY:-}" && -d "${KF34_ENV_HISTORY}" ]]; then cp "${KF34_ENV_HISTORY}"/*.env "${HISTD}/" 2>/dev/null
+elif git -C "${TEST_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
+  for c in $(git -C "${TEST_DIR}" log --all --format=%h -- ../../.env.example); do
+    git -C "${TEST_DIR}" show "${c}:deploy/.env.example" > "${HISTD}/${c}.env" 2>/dev/null || rm -f "${HISTD}/${c}.env"
+  done
+fi
+for h in "${HISTD}"/*.env; do
+  [[ -f "${h}" ]] || continue
+  next; HIST_SRC="${h}"; run_case $n "history .env.example $(basename "${h}" .env) (filled)" accept ESL "${G_ESL}"
+done
 
 # no scratch container left behind
 LEFT="$("${DOCKER_BIN}" ps -a --filter "name=${PREFIX}" --format '{{.Names}}' | grep -c . || true)"

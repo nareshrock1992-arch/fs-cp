@@ -218,6 +218,8 @@ fs_cli -x "reload mod_lua"
 
 ## Upgrades
 
+> After pulling, run `bash scripts/validate-deployment.sh` (and `sudo bash scripts/prepare-freeswitch.sh` if it reports an ESL / vars.xml difference); quote `.env` values that contain spaces, e.g. `INITIAL_ADMIN_NAME="System Administrator"` — messages: `TROUBLESHOOTING.md` → ".env and Docker check messages".
+
 ### Pull new images
 
 ```bash

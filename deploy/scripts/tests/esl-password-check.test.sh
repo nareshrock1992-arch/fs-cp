@@ -27,10 +27,41 @@ rand_mixed()  { printf '%s' "$(rand_hex 12)/+=Ab.-_@%:,~9"; }
 # Stub tools so nothing touches a real FreeSWITCH, Docker or network.
 STUB="${WORK}/stub-bin"
 mkdir -p "${STUB}"
-for t in fs_cli docker docker-compose curl timeout; do
+for t in fs_cli docker-compose curl timeout; do
   printf '#!/usr/bin/env bash\nexit 1\n' > "${STUB}/${t}"
   chmod +x "${STUB}/${t}"
 done
+# docker: a FAKE docker compose (round 5: prepare-freeswitch.sh needs
+# `docker compose config`). It answers "compose version" and
+# "compose config --format json"; everything else exits 1. The config JSON is
+#   - the file FAKE_CFG_JSON, if set, or
+#   - made from ./.env (cwd = deploy dir) with the scripts' own reader
+#     (dotenv_value), a value set in the environment winning, like compose.
+# So here compose and .env never differ unless a case says so; the real
+# docker compose is tested in compose-parity.test.sh.
+# FAKE_NO_COMPOSE=1: no compose at all. FAKE_CFG_RC: exit code of config.
+# FAKE_CFG_STDERR: text compose prints as a warning. ARGV_LOG: every call's
+# arguments are added to that file (for the "no value on a command line" test).
+{
+  echo '#!/usr/bin/env bash'
+  echo '[[ -n "${ARGV_LOG:-}" ]] && printf "docker %s\n" "$*" >> "${ARGV_LOG}"'
+  echo '[[ "${FAKE_NO_COMPOSE:-0}" == 1 ]] && exit 1'
+  echo 'case "$1 $2" in'
+  echo '  "compose version") echo "Docker Compose version v0.0.0-fake"; exit 0 ;;'
+  echo '  "compose config")'
+  echo '    [[ -n "${FAKE_CFG_STDERR:-}" ]] && echo "WARN[0000] The \"${FAKE_CFG_STDERR}\" variable is not set. Defaulting to a blank string." >&2'
+  echo '    [[ "${FAKE_CFG_RC:-0}" == 0 ]] || exit "${FAKE_CFG_RC}"'
+  echo '    if [[ -n "${FAKE_CFG_JSON:-}" ]]; then cat "${FAKE_CFG_JSON}"; exit 0; fi'
+  echo '    [[ -f .env && -f scripts/lib/esl-password.sh ]] || exit 1'
+  echo '    source scripts/lib/esl-password.sh'
+  echo '    j() { local v="$1"; v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//$'"'"'\t'"'"'/\\t}"; v="${v//\$/\$\$}"; v="${v//</\\u003c}"; v="${v//>/\\u003e}"; v="${v//&/\\u0026}"; printf "%s" "$v"; }'
+  echo '    e="${FS_ESL_PASSWORD-$(dotenv_value .env FS_ESL_PASSWORD)}"; k="${INTERNAL_API_KEY-$(dotenv_value .env INTERNAL_API_KEY)}"; u="${ENRS_API_URL-$(dotenv_value .env ENRS_API_URL)}"'
+  echo '    printf "{\n  \"name\": \"deploy\",\n  \"services\": {\n    \"cc-backend\": {\n      \"environment\": {\n        \"FS_ESL_PASSWORD\": \"%s\"\n      }\n    },\n    \"enrs-backend\": {\n      \"environment\": {\n        \"ENRS_API_URL\": \"%s\",\n        \"ESL_PASSWORD\": \"%s\",\n        \"INTERNAL_API_KEY\": \"%s\"\n      }\n    }\n  }\n}\n" "$(j "$e")" "$(j "$u")" "$(j "$e")" "$(j "$k")"'
+  echo '    exit 0 ;;'
+  echo 'esac'
+  echo 'exit 1'
+} > "${STUB}/docker"
+chmod +x "${STUB}/docker"
 export PATH="${STUB}:${PATH}"
 
 SAMPLE_CONF='<configuration name="event_socket.conf" description="Socket Client">
@@ -82,6 +113,8 @@ run_validate() { bash "$1/deploy/scripts/validate-deployment.sh" > "$1/out.txt" 
 no_secret_in() { ! grep -qF -- "$2" "$1/out.txt"; }
 
 REDIS_SECRET="$(rand_hex 20)"
+
+if [[ "${ONLY_ROUND5:-0}" != 1 ]]; then  # rounds 0-4 (skipped with ONLY_ROUND5=1)
 
 echo "== prepare-freeswitch.sh refuses weak ESL passwords"
 for pw in CHANGE_ME_esl_password ClueCon clueCON CLUECON abc123def456 "$(rand_hex 12)&x|y#z"; do
@@ -458,7 +491,8 @@ FS_ESL_PASSWORD="${SHELLPW}" run_validate "${sb}"
 check "validate: WARN, not FAIL, shell value not shown" 'grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt" && ! grep -q "FAIL.*shell environment" "${sb}/out.txt" && no_secret_in "${sb}" "${SHELLPW}"'
 sb="$(new_sandbox "shell-r3p" "${GOOD}")"
 FS_ESL_PASSWORD="${SHELLPW}" run_prepare "${sb}"; rc=$?
-check "prepare: writes the .env value, not the shell value (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && no_secret_in "${sb}" "${SHELLPW}"'
+# round 5: docker compose would give the backends the shell value -> refused
+check "prepare: shell value differs from .env -> refused, conf unchanged, no value shown (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && grep -q "different FS_ESL_PASSWORD than this script reads" "${sb}/out.txt" && no_secret_in "${sb}" "${SHELLPW}" && no_secret_in "${sb}" "${GOOD}"'
 
 echo "== legit configs still work"
 for kind in hex b64; do
@@ -537,7 +571,11 @@ for ch in NBSP NEL; do
 done
 sb="$(new_sandbox "s82-val" "${GOOD}")"; add_line "${sb}" "OTHER_NAME=abc${NBSP}def"
 run_prepare "${sb}"; rc=$?
-check "prepare: no-break space inside any value refused (exit ${rc})" 'refused_clean "${sb}" && grep -qE "line [0-9]+: OTHER_NAME has a character that is not plain ASCII" "${sb}/out.txt"'
+# round 5 (tiered lint): only a WARN for a name the scripts do not read
+check "prepare: no-break space inside another name's value: WARN, accepted (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qE "WARN.*line [0-9]+: OTHER_NAME has a character that is not plain ASCII" "${sb}/out.txt"'
+sb="$(new_sandbox "s82-val2" "${GOOD}")"; add_line "${sb}" "SERVER_NAME=abc${NBSP}def"
+run_prepare "${sb}"; rc=$?
+check "prepare: no-break space inside SERVER_NAME (read by the scripts) refused (exit ${rc})" 'refused_clean "${sb}" && grep -qE "line [0-9]+: SERVER_NAME has a character that is not plain ASCII" "${sb}/out.txt"'
 
 echo "== FS-R4 / Q8-1: a quote not closed on its line (multi-line value) is refused"
 sb="$(new_sandbox "r4-unclosed" "${GOOD}")"
@@ -585,7 +623,7 @@ sb="$(new_sandbox "q82-v-none" "${GOOD}" "${GOOD}")"
 check "validate: no shell value -> no INTERNAL_API_KEY / ENRS_API_URL warning" '! grep -qE "(INTERNAL_API_KEY|ENRS_API_URL) is set in your shell" "${sb}/out.txt"'
 sb="$(new_sandbox "q82-p" "${GOOD}")"; K="$(dotenv_value_of "${sb}" INTERNAL_API_KEY)"
 INTERNAL_API_KEY="${SHKEY}" FS_ESL_PASSWORD="${OTHER}" run_prepare "${sb}"; rc=$?
-check "prepare: warns for shell INTERNAL_API_KEY + FS_ESL_PASSWORD, writes the .env values (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qF "FS_INTERNAL_KEY=${K}\"" "${sb}/fsconf/vars.xml" && grep -q "WARN.*INTERNAL_API_KEY is set in your shell environment" "${sb}/out.txt" && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt"'
+check "prepare: warns for shell INTERNAL_API_KEY + FS_ESL_PASSWORD, refuses (compose differs), nothing written (exit ${rc})" '[[ ${rc} -ne 0 && "$(conf_pw "${sb}")" == "ClueCon" ]] && vars_unchanged "${sb}" && grep -q "WARN.*INTERNAL_API_KEY is set in your shell environment" "${sb}/out.txt" && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt"'
 check "  shell values not in output" 'no_secret_in "${sb}" "${SHKEY}" && no_secret_in "${sb}" "${OTHER}"'
 
 echo "== validate: what docker compose resolves vs .env and the FreeSWITCH files (fake docker)"
@@ -705,7 +743,7 @@ cmp_sandbox env-url
 check "exported ENRS_API_URL in the shell: compose check FAILs" 'grep -q "FAIL.*enrs-backend ENRS_API_URL a different value than vars.xml ENRS_API_URL" "${sb}/out.txt"'
 
 cmp_sandbox cfg-missing
-run_validate "${sb}"
+FAKE_NO_COMPOSE=1 run_validate "${sb}"
 check "docker compose not available: WARN 'could not check what Docker resolves'" 'grep -q "WARN.*Could not check what Docker resolves: docker compose is not available" "${sb}/out.txt"'
 
 cmp_sandbox cfg-noservice; printf '{\n  "name": "deploy",\n  "services": {\n    "other": {\n      "image": "x"\n    }\n  }\n}\n' > "${sb}/cfg.json"
@@ -744,6 +782,310 @@ run_prepare "${sb}"; rc=$?
 check "filled .env.example: prepare accepted, password + key written (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qF "FS_INTERNAL_KEY=${KX}\"" "${sb}/fsconf/vars.xml" && no_secret_in "${sb}" "${KX}"'
 run_validate "${sb}"
 check "filled .env.example: validate has no .env line FAIL" '! grep -qE "${LINT_FAIL_RE}" "${sb}/out.txt" && grep -q "PASS.*No name is set twice" "${sb}/out.txt" && no_secret_in "${sb}" "${RX}"'
+
+fi  # end of the rounds 0-4 sections (ONLY_ROUND5=1 skips them)
+
+
+# ---------------------------------------------------------------------------
+# Round 5 (KF-34 redesign, review of b5f8617): Docker is the source of truth.
+# prepare takes the ESL password, INTERNAL_API_KEY and ENRS_API_URL from
+# `docker compose config` and refuses on any difference with .env; tiered
+# .env lint (structure: ERROR everywhere; value oddities: ERROR for the names
+# the scripts read or secrets, WARN for others). Self-contained (helpers of
+# its own), so it also runs alone: ONLY_ROUND5=1 (used to run these cases
+# against older script versions).
+# ---------------------------------------------------------------------------
+R5_VARS_ORIG="$(printf '<include>\n</include>')"
+r5_x()       { echo "$1/fsconf/autoload_configs/event_socket.conf.xml"; }
+r5_clean()   { [[ ${rc} -ne 0 && "$(conf_pw "$1")" == "ClueCon" && "$(cat "$1/fsconf/vars.xml")" == "${R5_VARS_ORIG}" ]]; }
+r5_get()     { grep "^$2=" "$1/deploy/.env" | head -1 | cut -d= -f2-; }
+r5_drop()    { grep -v "^$2=" "$1/deploy/.env" > "$1/env.tmp"; mv "$1/env.tmp" "$1/deploy/.env"; }
+r5_add()     { if [[ "${3-}" == top ]]; then { printf '%s\n' "$2"; cat "$1/deploy/.env"; } > "$1/env.tmp"
+               else { cat "$1/deploy/.env"; printf '%s\n' "$2"; } > "$1/env.tmp"; fi; mv "$1/env.tmp" "$1/deploy/.env"; }
+r5_json()    { # FILE CC_ESL ENRS_ESL KEY URL
+  printf '{\n  "name": "deploy",\n  "services": {\n    "cc-backend": {\n      "environment": {\n        "FS_ESL_PASSWORD": "%s"\n      }\n    },\n    "enrs-backend": {\n      "environment": {\n        "ENRS_API_URL": "%s",\n        "ESL_PASSWORD": "%s",\n        "INTERNAL_API_KEY": "%s"\n      }\n    }\n  }\n}\n' "$2" "$5" "$3" "$4" > "$1"
+}
+# FAIL lines of validate sections 1, 2 and 2b (the .env / ESL / compose part)
+r5_env_fails() { sed -n '/1\. \.env Parsing/,/3\. FreeSWITCH Directories/p' "$1/out.txt" | grep -c "FAIL" || true; }
+# fs_cli that answers like a running FreeSWITCH (so section 2 has no fs_cli FAIL)
+R5_FSUP="${WORK}/stub-fsup"; mkdir -p "${R5_FSUP}"
+printf '#!/usr/bin/env bash\necho "UP 0 years, 0 days, 0 hours"\nexit 0\n' > "${R5_FSUP}/fs_cli"; chmod +x "${R5_FSUP}/fs_cli"
+BSL='\'
+
+echo "== round 5 / SEC-9 + FS-R5: backslash inside quotes is refused everywhere (compose reads it as an escape)"
+GOOD="$(rand_hex 24)"; OTHER="$(rand_hex 24)"; OKEY="$(rand_hex 32)"
+for c in c1 c2 c3 c4 fsr5 fsr5sq; do
+  sb="$(new_sandbox "r5-${c}" "${GOOD}")"
+  case "${c}" in
+    c1)   r5_drop "${sb}" SERVER_NAME; r5_add "${sb}" "SERVER_NAME=\"x${BSL}\" #\" FS_ESL_PASSWORD=${OTHER}" top ;;
+    c2)   r5_drop "${sb}" SERVER_NAME; r5_add "${sb}" "SERVER_NAME=\"x${BSL}\" #\" FS_ESL_PASSWORD=${OTHER}" ;;
+    c3)   r5_drop "${sb}" SERVER_NAME; r5_add "${sb}" "SERVER_NAME='x${BSL}' #' INTERNAL_API_KEY=${OKEY}" ;;
+    c4)   r5_drop "${sb}" SERVER_NAME; r5_add "${sb}" "SERVER_NAME='x${BSL}' #"; r5_add "${sb}" "FS_ESL_PASSWORD=${OTHER}"; r5_add "${sb}" "# '" ;;
+    fsr5) r5_add "${sb}" "FS_NOTE=\"abc${BSL}\"" top; r5_add "${sb}" '# end "' ;;
+    fsr5sq) r5_add "${sb}" "FS_NOTE='abc${BSL}'" top; r5_add "${sb}" "# end '" ;;
+  esac
+  cp "${sb}/deploy/.env" "${sb}/env.case"
+  run_prepare "${sb}"; rc=$?
+  check "prepare ${c}: refused, event_socket.conf.xml + vars.xml unchanged (exit ${rc})" 'r5_clean "${sb}"'
+  check "  says 'has a backslash inside quotes' with the line, no value shown" 'grep -qE "line [0-9]+: (SERVER_NAME|FS_NOTE) has a backslash inside quotes" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${OKEY}"'
+  sb2="$(new_sandbox "r5-${c}-v" "${GOOD}" "${GOOD}")"; cp "${sb}/env.case" "${sb2}/deploy/.env"
+  sed -i "s|${sb}/fsconf|${sb2}/fsconf|g" "${sb2}/deploy/.env"
+  run_validate "${sb2}"
+  check "validate ${c}: FAIL backslash line, stops after 2b, no value shown" 'grep -qE "FAIL.*has a backslash inside quotes" "${sb2}/out.txt" && grep -q "Stopped after section 2b" "${sb2}/out.txt" && no_secret_in "${sb2}" "${GOOD}" && no_secret_in "${sb2}" "${OTHER}" && no_secret_in "${sb2}" "${OKEY}"'
+done
+for v in "\"a${BSL}nb\"" "'a${BSL}nb'" "\"${BSL}\"" "\"ab${BSL}${BSL}\""; do
+  sb="$(new_sandbox "r5-bsx-$RANDOM" "${GOOD}")"; r5_add "${sb}" "CC_ADMIN_NAME=${v}"
+  run_prepare "${sb}"; rc=$?
+  check "prepare: CC_ADMIN_NAME=${v} (not a name the scripts read) still refused (exit ${rc})" 'r5_clean "${sb}" && grep -q "CC_ADMIN_NAME has a backslash inside quotes" "${sb}/out.txt"'
+done
+
+echo "== round 5 / SEC-9 note: NUL byte refused (value line and comment line)"
+for where in value comment; do
+  sb="$(new_sandbox "r5-nul-${where}" "${GOOD}")"
+  if [[ "${where}" == value ]]; then
+    K="$(r5_get "${sb}" INTERNAL_API_KEY)"; r5_drop "${sb}" INTERNAL_API_KEY
+    { printf 'INTERNAL_API_KEY=%s' "${K:0:10}"; printf '\000'; printf '%s\n' "${K:10}"; } >> "${sb}/deploy/.env"
+  else
+    { printf '# '; printf '\000'; printf ' FS_ESL_PASSWORD=%s\n' "${OTHER}"; } >> "${sb}/deploy/.env"
+  fi
+  run_prepare "${sb}"; rc=$?
+  check "prepare: NUL byte in a ${where} line refused, nothing written (exit ${rc})" 'r5_clean "${sb}" && grep -q "has a NUL byte" "${sb}/out.txt" && no_secret_in "${sb}" "${OTHER}"'
+  sb2="$(new_sandbox "r5-nul-${where}-v" "${GOOD}" "${GOOD}")"; cp "${sb}/deploy/.env" "${sb2}/deploy/.env"
+  sed -i "s|${sb}/fsconf|${sb2}/fsconf|g" "${sb2}/deploy/.env"
+  run_validate "${sb2}"
+  check "validate: NUL byte (${where}) is a FAIL" 'grep -q "FAIL.*has a NUL byte" "${sb2}/out.txt" && grep -q "Stopped after section 2b" "${sb2}/out.txt"'
+done
+
+echo "== round 5 / SEC-9 LOW: \" #\" inside quotes is read like docker compose (part of the value)"
+if ( source "${SRC_SCRIPTS}/lib/esl-password.sh"; f="${WORK}/r5-hashq.env"
+     printf '%s\n' 'CC_ADMIN_NAME="Ops #1 team"' "SITE='a #b' # c" 'PLAIN=v # c' 'TR=v   ' > "${f}"
+     [[ "$(dotenv_value "${f}" CC_ADMIN_NAME)" == "Ops #1 team" && "$(dotenv_value "${f}" SITE)" == "a #b" \
+        && "$(dotenv_value "${f}" PLAIN)" == "v" && "$(dotenv_value "${f}" TR)" == "v" ]] ); then
+  ok "dotenv_value: \"a #b\" -> a #b, 'a #b' # c -> a #b, v # c -> v, trailing spaces dropped (as compose v5.4.0)"
+else bad "dotenv_value: \"a #b\" -> a #b, 'a #b' # c -> a #b, v # c -> v, trailing spaces dropped (as compose v5.4.0)"; fi
+sb="$(new_sandbox "r5-hashq" "${GOOD}")"; r5_add "${sb}" 'CC_ADMIN_NAME="Ops #1 team"'
+run_prepare "${sb}"; rc=$?
+check "prepare: CC_ADMIN_NAME=\"Ops #1 team\" accepted, no ERROR/WARN for it (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && ! grep -q "CC_ADMIN_NAME" "${sb}/out.txt"'
+sb="$(new_sandbox "r5-hashq-esl" "\"${GOOD} #x\"")"
+run_prepare "${sb}"; rc=$?
+check "prepare: FS_ESL_PASSWORD=\"<pw> #x\" refused by the password rules (whole quoted text is the value) (exit ${rc})" 'r5_clean "${sb}" && grep -q "character that is not allowed" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}"'
+
+echo "== round 5 / AC5: docker compose missing or broken"
+sb="$(new_sandbox "r5-nocompose" "${GOOD}")"
+FAKE_NO_COMPOSE=1 run_prepare "${sb}"; rc=$?
+check "prepare: no docker compose -> refused, nothing written, clear message (exit ${rc})" 'r5_clean "${sb}" && grep -q "docker compose is not available, so this script cannot check" "${sb}/out.txt" && grep -q "Nothing was changed" "${sb}/out.txt"'
+sb="$(new_sandbox "r5-nocompose-v" "${GOOD}" "${GOOD}")"
+FAKE_NO_COMPOSE=1 run_validate "${sb}"
+check "validate: no docker compose -> WARN, no compose PASS" 'grep -q "WARN.*Could not check what Docker resolves: docker compose is not available" "${sb}/out.txt" && ! grep -q "PASS.*docker compose gives" "${sb}/out.txt"'
+R5_ERR="$(rand_hex 16)"
+sb="$(new_sandbox "r5-broken" "${GOOD}")"
+FAKE_CFG_RC=1 FAKE_CFG_STDERR="${R5_ERR}" run_prepare "${sb}"; rc=$?
+check "prepare: 'docker compose config' fails -> refused, its stderr not shown (exit ${rc})" 'r5_clean "${sb}" && grep -q "docker compose config. failed" "${sb}/out.txt" && no_secret_in "${sb}" "${R5_ERR}"'
+sb="$(new_sandbox "r5-broken-v" "${GOOD}" "${GOOD}")"
+FAKE_CFG_RC=1 FAKE_CFG_STDERR="${R5_ERR}" run_validate "${sb}"
+check "validate: compose config fails -> WARN, stderr not shown, never PASS" 'grep -q "WARN.*Could not check what Docker resolves: .docker compose config. failed" "${sb}/out.txt" && no_secret_in "${sb}" "${R5_ERR}" && ! grep -q "PASS.*docker compose gives" "${sb}/out.txt"'
+sb="$(new_sandbox "r5-warnonly" "${GOOD}")"
+FAKE_CFG_STDERR="${R5_ERR}" run_prepare "${sb}"; rc=$?
+check "prepare: compose prints a warning but works -> accepted, warning text not shown (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && no_secret_in "${sb}" "${R5_ERR}"'
+sb="$(new_sandbox "r5-noservice" "${GOOD}")"
+printf '{\n  "name": "deploy",\n  "services": {\n    "cc-backend": {\n      "environment": {\n        "FS_ESL_PASSWORD": "x"\n      }\n    }\n  }\n}\n' > "${sb}/cfg.json"
+FAKE_CFG_JSON="${sb}/cfg.json" run_prepare "${sb}"; rc=$?
+check "prepare: compose output without enrs-backend -> refused 'does not pass' (exit ${rc})" 'r5_clean "${sb}" && grep -q "docker compose does not pass ESL_PASSWORD to enrs-backend" "${sb}/out.txt"'
+
+echo "== round 5: what docker compose resolves must equal .env (prepare refuses on any difference)"
+sb="$(new_sandbox "r5-esl2" "${GOOD}")"; K="$(r5_get "${sb}" INTERNAL_API_KEY)"
+r5_json "${sb}/cfg.json" "${GOOD}" "${OTHER}" "${K}" "http://127.0.0.1:4100"
+FAKE_CFG_JSON="${sb}/cfg.json" run_prepare "${sb}"; rc=$?
+check "prepare: cc-backend and enrs-backend ESL passwords differ -> refused (exit ${rc})" 'r5_clean "${sb}" && grep -q "different ESL passwords" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}"'
+for what in ESL KEY URL; do
+  sb="$(new_sandbox "r5-diff-${what}" "${GOOD}")"; K="$(r5_get "${sb}" INTERNAL_API_KEY)"
+  case "${what}" in
+    ESL) r5_json "${sb}/cfg.json" "${OTHER}" "${OTHER}" "${K}" "http://127.0.0.1:4100"; nm=FS_ESL_PASSWORD ;;
+    KEY) r5_json "${sb}/cfg.json" "${GOOD}" "${GOOD}" "${OKEY}" "http://127.0.0.1:4100"; nm=INTERNAL_API_KEY ;;
+    URL) r5_json "${sb}/cfg.json" "${GOOD}" "${GOOD}" "${K}" "http://127.0.0.1:4999"; nm=ENRS_API_URL ;;
+  esac
+  ln="$(grep -n "^${nm}=" "${sb}/deploy/.env" | cut -d: -f1)"
+  FAKE_CFG_JSON="${sb}/cfg.json" run_prepare "${sb}"; rc=$?
+  check "prepare: compose ${nm} != .env -> refused, names setting + 'line ${ln}', no value (exit ${rc})" 'r5_clean "${sb}" && grep -qF "different ${nm} than this script reads from ${sb}/deploy/.env (line ${ln})" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}" && no_secret_in "${sb}" "${OTHER}" && no_secret_in "${sb}" "${OKEY}" && no_secret_in "${sb}" "${K}"'
+done
+
+echo "== round 5: empty values"
+sb="$(new_sandbox "r5-empty-c" "${GOOD}")"; K="$(r5_get "${sb}" INTERNAL_API_KEY)"
+r5_json "${sb}/cfg.json" "${GOOD}" "" "${K}" "http://127.0.0.1:4100"
+FAKE_CFG_JSON="${sb}/cfg.json" run_prepare "${sb}"; rc=$?
+check "prepare: compose gives enrs-backend an empty ESL_PASSWORD -> refused (exit ${rc})" 'r5_clean "${sb}" && grep -q "docker compose gives enrs-backend an empty ESL_PASSWORD" "${sb}/out.txt"'
+for nm in FS_ESL_PASSWORD INTERNAL_API_KEY ENRS_API_URL; do
+  for ev in "" '""'; do
+    sb="$(new_sandbox "r5-empty-${nm}-$RANDOM" "${GOOD}")"; r5_drop "${sb}" "${nm}"; r5_add "${sb}" "${nm}=${ev}"
+    run_prepare "${sb}"; rc=$?
+    check "prepare: ${nm}=${ev} (empty) refused, nothing written (exit ${rc})" 'r5_clean "${sb}" && grep -qE "${nm} (is not set|is empty)" "${sb}/out.txt"'
+  done
+done
+
+echo "== round 5: a name set in the shell (compose would give the backends that value)"
+SHPW="$(rand_hex 24)"
+sb="$(new_sandbox "r5-shell" "${GOOD}")"
+FS_ESL_PASSWORD="${SHPW}" run_prepare "${sb}"; rc=$?
+check "prepare: shell FS_ESL_PASSWORD -> WARN + refused, nothing written, no value (exit ${rc})" 'r5_clean "${sb}" && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt" && grep -q "unset FS_ESL_PASSWORD" "${sb}/out.txt" && no_secret_in "${sb}" "${SHPW}" && no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "r5-shell-same" "${GOOD}")"
+FS_ESL_PASSWORD="${GOOD}" run_prepare "${sb}"; rc=$?
+check "prepare: shell value equal to .env -> WARN, accepted (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -q "WARN.*FS_ESL_PASSWORD is set in your shell environment" "${sb}/out.txt"'
+
+echo "== round 5 / AC4: legit values in other names are accepted (WARN only)"
+AR=$'\xd9\x85\xd8\xaf\xd9\x8a\xd8\xb1 \xd8\xa7\xd9\x84\xd9\x86\xd8\xb8\xd8\xa7\xd9\x85'   # Arabic "system administrator"
+ACC=$'Jos\xc3\xa9 M\xc3\xbcller'
+for c in arabic accented unquoted-space trailing trailing-comment; do
+  sb="$(new_sandbox "r5-legit-${c}" "${GOOD}")"
+  case "${c}" in
+    arabic)   r5_add "${sb}" "INITIAL_ADMIN_NAME=\"${AR}\""; want="WARN.*INITIAL_ADMIN_NAME has a character that is not plain ASCII" ;;
+    accented) r5_add "${sb}" "CC_ADMIN_NAME='${ACC}'"; want="WARN.*CC_ADMIN_NAME has a character that is not plain ASCII" ;;
+    unquoted-space) r5_add "${sb}" "INITIAL_ADMIN_NAME=System Administrator"; want="WARN.*INITIAL_ADMIN_NAME has spaces in a value without quotes.*pair of quotes" ;;
+    trailing) r5_add "${sb}" "SITE_LABEL=Main office   "; want="WARN.*SITE_LABEL has spaces or TABs at the end of the line. Remove them \(docker compose ignores them\)" ;;
+    trailing-comment) r5_add "${sb}" "SITE_LABEL=Main   # the label"; want="" ;;
+  esac
+  run_prepare "${sb}"; rc=$?
+  check "prepare ${c}: accepted, password written, no ERROR (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && ! grep -q "ERROR" "${sb}/out.txt"'
+  if [[ -n "${want}" ]]; then check "  WARN names the line and the right advice" 'grep -qE "${want}" "${sb}/out.txt"'
+  else check "  no WARN for a value + spaces + #comment" '! grep -q "SITE_LABEL" "${sb}/out.txt"'; fi
+  run_validate "${sb}"
+  check "validate ${c}: no FAIL in sections 1/2b for .env lines, runs on to section 3 (WARN only)" '! grep -qE "FAIL.*(line [0-9]+|is set [0-9]+ times)" "${sb}/out.txt" && grep -q "3. FreeSWITCH Directories" "${sb}/out.txt" && ! grep -q "Stopped after section 2b" "${sb}/out.txt"'
+done
+for c in trailing space nonascii quote; do
+  sb="$(new_sandbox "r5-strict-${c}" "${GOOD}")"; RP="$(r5_get "${sb}" REDIS_PASSWORD)"; r5_drop "${sb}" REDIS_PASSWORD
+  case "${c}" in
+    trailing) r5_add "${sb}" "REDIS_PASSWORD=${RP}   "; want="REDIS_PASSWORD has spaces or TABs at the end of the line. Remove them" ;;
+    space)    r5_add "${sb}" "REDIS_PASSWORD=${RP} x"; want="REDIS_PASSWORD has a space or TAB in its value" ;;
+    nonascii) r5_add "${sb}" "REDIS_PASSWORD=\"${RP}${ACC}\""; want="REDIS_PASSWORD has a character that is not plain ASCII" ;;
+    quote)    r5_add "${sb}" "REDIS_PASSWORD=${RP}'x"; want="REDIS_PASSWORD has a quote character inside a value without quotes" ;;
+  esac
+  run_prepare "${sb}"; rc=$?
+  check "prepare: ${c} in REDIS_PASSWORD (a secret) still refused, right message, no value (exit ${rc})" 'r5_clean "${sb}" && grep -qF "${want}" "${sb}/out.txt" && no_secret_in "${sb}" "${RP}"'
+  [[ "${c}" == trailing ]] && check "  trailing-space message no longer says to add quotes" '! grep "REDIS_PASSWORD has spaces" "${sb}/out.txt" | grep -q "quotes"'
+done
+sb="$(new_sandbox "r5-tab-sp-hash" "${GOOD}"$'\t'" # (REQUIRED)")"
+run_prepare "${sb}"; rc=$?
+check "prepare: password + TAB + SPACE # comment (TAB before the comment) refused (exit ${rc})" 'r5_clean "${sb}" && grep -q "FS_ESL_PASSWORD has a space or TAB in its value" "${sb}/out.txt" && no_secret_in "${sb}" "${GOOD}"'
+sb="$(new_sandbox "r5-tab-sp-hash-o" "${GOOD}")"; r5_add "${sb}" "SITE_LABEL=Main"$'\t'" # label"
+run_prepare "${sb}"; rc=$?
+check "prepare: same TAB before ' #' in another name: WARN, accepted (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -q "WARN.*SITE_LABEL has spaces in a value without quotes" "${sb}/out.txt"'
+sb="$(new_sandbox "r5-strict-server" "${GOOD}")"; r5_drop "${sb}" SERVER_NAME; r5_add "${sb}" "SERVER_NAME=omni invalid"
+run_prepare "${sb}"; rc=$?
+check "prepare: SERVER_NAME (read by validate) with an unquoted space refused (exit ${rc})" 'r5_clean "${sb}" && grep -q "SERVER_NAME has a space or TAB in its value" "${sb}/out.txt"'
+
+echo "== round 5 / AC3: every shipped deploy/.env.example (filled with valid throwaway values)"
+# Versions: from git (git log --all) when this runs inside the repo, or from
+# KF34_ENV_HISTORY (a folder of <commit>.env files) for copies without .git.
+HIST="${WORK}/env-history"; mkdir -p "${HIST}"
+if [[ -n "${KF34_ENV_HISTORY:-}" && -d "${KF34_ENV_HISTORY}" ]]; then
+  cp "${KF34_ENV_HISTORY}"/*.env "${HIST}/" 2>/dev/null
+elif git -C "${TEST_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
+  for c in $(git -C "${TEST_DIR}" log --all --format=%h -- ../../.env.example); do
+    git -C "${TEST_DIR}" show "${c}:deploy/.env.example" > "${HIST}/${c}.env" 2>/dev/null || rm -f "${HIST}/${c}.env"
+  done
+fi
+# r5_fill SRC DST SANDBOX — placeholders (CHANGE_ME / REPLACE_WITH) replaced by
+# random values, FS_* folders pointed at the sandbox, the names prepare needs
+# added when an old version has no such line. Comments after values are kept.
+r5_fill() {
+  local line nm rest tok suf v seen=" "
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      nm="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"; seen+="${nm} "
+      tok="${rest%%[ $'\t']*}"; suf="${rest:${#tok}}"; v=""
+      case "${nm}" in
+        FS_ESL_PASSWORD)  v="${R5H_ESL}" ;;
+        INTERNAL_API_KEY) v="${R5H_KEY}" ;;
+        FS_CONF_DIR|FS_SCRIPT_DIR|FS_RECORDING_DIR) v="$3/fsconf" ;;
+        *) if [[ "${tok}" == *CHANGE_ME* || "${tok}" == *REPLACE_WITH* ]]; then
+             if [[ "${nm}" == *PASSWORD* ]]; then v="$(rand_hex 20)"; else v="$(rand_hex 32)"; fi
+           fi ;;
+      esac
+      [[ -n "${v}" ]] && line="${nm}=${v}${suf}"
+    fi
+    printf '%s\n' "${line}"
+  done < "$1" > "$2"
+  [[ "${seen}" == *" FS_CONF_DIR "* ]]      || printf 'FS_CONF_DIR=%s/fsconf\n' "$3" >> "$2"
+  [[ "${seen}" == *" FS_ESL_PASSWORD "* ]]  || printf 'FS_ESL_PASSWORD=%s\n' "${R5H_ESL}" >> "$2"
+  [[ "${seen}" == *" INTERNAL_API_KEY "* ]] || printf 'INTERNAL_API_KEY=%s\n' "${R5H_KEY}" >> "$2"
+  [[ "${seen}" == *" ENRS_API_URL "* ]]     || printf 'ENRS_API_URL=http://127.0.0.1:4100\n' >> "$2"
+  [[ "${seen}" == *" FS_SCRIPT_DIR "* ]]    || printf 'FS_SCRIPT_DIR=%s/fsconf\n' "$3" >> "$2"
+  [[ "${seen}" == *" FS_RECORDING_DIR "* ]] || printf 'FS_RECORDING_DIR=%s/fsconf\n' "$3" >> "$2"
+  [[ "${seen}" == *" CC_API_BASE "* ]]      || printf 'CC_API_BASE=/cc/api\n' >> "$2"
+  [[ "${seen}" == *" ENRS_API_BASE "* ]]    || printf 'ENRS_API_BASE=/enrs/api\n' >> "$2"
+  return 0
+}
+NHIST=0
+for h in "${HIST}"/*.env; do
+  [[ -f "${h}" ]] || continue
+  NHIST=$((NHIST+1)); c="$(basename "${h}" .env)"
+  R5H_ESL="$(rand_hex 24)"; R5H_KEY="$(rand_hex 32)"
+  sb="$(new_sandbox "r5-hist-${c}" "${R5H_ESL}")"; r5_fill "${h}" "${sb}/deploy/.env" "${sb}"
+  run_prepare "${sb}"; rc=$?
+  check "history ${c}: prepare accepted (WARN allowed), password + key written (exit ${rc})" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${R5H_ESL}" ]] && grep -qF "FS_INTERNAL_KEY=${R5H_KEY}\"" "${sb}/fsconf/vars.xml" && ! grep -q "ERROR" "${sb}/out.txt" && no_secret_in "${sb}" "${R5H_ESL}" && no_secret_in "${sb}" "${R5H_KEY}"'
+  PATH="${R5_FSUP}:${PATH}" run_validate "${sb}"
+  check "  validate: no FAIL in sections 1, 2, 2b; compose check 4x PASS; runs on to section 3 (warnings: $(grep -c "WARN" "${sb}/out.txt"))" '[[ "$(r5_env_fails "${sb}")" == 0 && "$(grep -c "PASS.*docker compose gives .* the same value as .env and" "${sb}/out.txt")" == 4 ]] && grep -q "3. FreeSWITCH Directories" "${sb}/out.txt" && no_secret_in "${sb}" "${R5H_ESL}" && no_secret_in "${sb}" "${R5H_KEY}"'
+done
+if [[ ${NHIST} -gt 0 ]]; then ok "history: ${NHIST} .env.example versions checked"
+else echo "  SKIP  history: no git and no KF34_ENV_HISTORY folder (not counted)"; fi
+
+echo "== round 5 / AC6: no secret on any command line (argv of every external tool logged)"
+ARGVW="${WORK}/stub-argv"; mkdir -p "${ARGVW}"; ARGV_FILE="${WORK}/argv.log"; : > "${ARGV_FILE}"
+for t in sed grep awk tr cut head tail cat cp mv rm mktemp date dirname basename sha256sum openssl wc od diff cmp sort uniq env printf echo tee xargs find chmod chown ls; do
+  real="$(PATH="${PATH#"${STUB}:"}" command -v "${t}" 2>/dev/null)" || continue
+  [[ "${real}" == /* ]] || continue
+  printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "%s" "$*" >> "%s"\nexec "%s" "$@"\n' "${t}" "${ARGV_FILE}" "${real}" > "${ARGVW}/${t}"
+  chmod +x "${ARGVW}/${t}"
+done
+sb="$(new_sandbox "r5-argv" "${GOOD}")"; K="$(r5_get "${sb}" INTERNAL_API_KEY)"
+ARGV_LOG="${ARGV_FILE}" PATH="${ARGVW}:${PATH}" bash "${sb}/deploy/scripts/prepare-freeswitch.sh" > "${sb}/out.txt" 2>&1; rc=$?
+check "prepare (argv logged): accepted, password + key written (exit ${rc}, $(wc -l < "${ARGV_FILE}") tool calls logged)" '[[ ${rc} -eq 0 && "$(conf_pw "${sb}")" == "${GOOD}" ]] && grep -qF "FS_INTERNAL_KEY=${K}\"" "${sb}/fsconf/vars.xml" && [[ "$(wc -l < "${ARGV_FILE}")" -gt 10 ]]'
+check "  ESL password and INTERNAL_API_KEY on no command line" '! grep -qF "${GOOD}" "${ARGV_FILE}" && ! grep -qF "${K}" "${ARGV_FILE}"'
+: > "${ARGV_FILE}"
+ARGV_LOG="${ARGV_FILE}" PATH="${ARGVW}:${PATH}" bash "${sb}/deploy/scripts/validate-deployment.sh" > "${sb}/out.txt" 2>&1
+check "validate (argv logged): ESL password and INTERNAL_API_KEY on no command line ($(wc -l < "${ARGV_FILE}") calls)" '[[ "$(wc -l < "${ARGV_FILE}")" -gt 10 ]] && ! grep -qF "${GOOD}" "${ARGV_FILE}" && ! grep -qF "${K}" "${ARGV_FILE}"'
+: > "${ARGV_FILE}"; sb="$(new_sandbox "r5-argv-bad" "${GOOD}")"; r5_add "${sb}" "SERVER_NAME=\"x${BSL}\" #\" FS_ESL_PASSWORD=${OTHER}"
+ARGV_LOG="${ARGV_FILE}" PATH="${ARGVW}:${PATH}" bash "${sb}/deploy/scripts/prepare-freeswitch.sh" > "${sb}/out.txt" 2>&1
+check "prepare refusing a tricky .env (argv logged): no password on a command line" '! grep -qF "${GOOD}" "${ARGV_FILE}" && ! grep -qF "${OTHER}" "${ARGV_FILE}"'
+
+echo "== round 5 / AC7: FreeSWITCH files written as before"
+sb="$(new_sandbox "r5-rerun" "${GOOD}")"; cp "$(r5_x "${sb}")" "${sb}/before.xml"
+run_prepare "${sb}"; rc=$?; cp "$(r5_x "${sb}")" "${sb}/first.xml"
+run_prepare "${sb}"; rc2=$?
+check "event_socket.conf.xml: only the password line changed; re-run byte-identical (exit ${rc}/${rc2})" '[[ ${rc} -eq 0 && ${rc2} -eq 0 ]] && [[ "$(diff "${sb}/before.xml" "${sb}/first.xml" | grep -c "^[<>]")" == 2 ]] && cmp -s "${sb}/first.xml" "$(r5_x "${sb}")" && grep -q "listen-ip\" value=\"127.0.0.1\"" "$(r5_x "${sb}")" && grep -q "apply-inbound-acl\" value=\"loopback.auto\"" "$(r5_x "${sb}")"'
+# write_var is now pure bash: same bytes as the old sed version (kept here)
+old_write_var() {
+  local FILE="$1" NAME="$2" VALUE="$3" ESCAPED_VALUE
+  ESCAPED_VALUE=$(printf '%s\n' "${VALUE}" | sed 's/[[\.*^$()+?{|]/\\&/g')
+  if grep -q "\"${NAME}\"" "${FILE}" 2>/dev/null; then
+    sed -i "s|name=\"${NAME}\" data=\"[^\"]*\"|name=\"${NAME}\" data=\"${ESCAPED_VALUE}\"|g" "${FILE}"
+  else
+    sed -i "s|</include>|  <X-PRE-PROCESS cmd=\"set\" data=\"${NAME}=${ESCAPED_VALUE}\"/>\n</include>|" "${FILE}"
+  fi
+}
+i=0
+for shape in default existing update update2 noinclude crlf twoinclude nofinalnl; do
+  i=$((i+1)); sb="$(new_sandbox "r5-wv-${shape}" "$(rand_mixed)")"; K="$(r5_get "${sb}" INTERNAL_API_KEY)"; V="${sb}/fsconf/vars.xml"
+  case "${shape}" in
+    existing)   printf '<include>\n  <X-PRE-PROCESS cmd="set" data="domain=$${local_ip_v4}"/>\n  <X-PRE-PROCESS cmd="set" data="FS_INTERNAL_KEY=old"/>\n</include>\n' > "${V}" ;;
+    update)     printf '<include>\n  <X-PRE-PROCESS cmd="set" name="FS_INTERNAL_KEY" data="old1"/>\n  <x name="ENRS_API_URL" data="u"/>\n</include>\n' > "${V}" ;;
+    update2)    printf '<include>\n  <a name="FS_INTERNAL_KEY" data="o1"/><b name="FS_INTERNAL_KEY" data="o2"/> name="FS_INTERNAL_KEY" data="open\n  "FS_INTERNAL_KEY"\n</include>\n' > "${V}" ;;
+    noinclude)  printf '<root>\n</root>\n' > "${V}" ;;
+    crlf)       printf '<include>\r\n  <X-PRE-PROCESS cmd="set" data="a=b"/>\r\n</include>\r\n' > "${V}" ;;
+    twoinclude) printf '<include></include>\n<include>\n</include>x</include>\n' > "${V}" ;;
+    nofinalnl)  printf '<include>\n</include>' > "${V}" ;;
+  esac
+  cp "${V}" "${sb}/old.xml"
+  if [[ "${shape}" == crlf ]]; then
+    # expected bytes written out (= GNU sed on Linux, the deploy target; the
+    # MSYS sed of Git Bash would also drop the CRs, the product keeps them)
+    printf '<include>\r\n  <X-PRE-PROCESS cmd="set" data="a=b"/>\r\n  <X-PRE-PROCESS cmd="set" data="FS_INTERNAL_KEY=%s"/>\n  <X-PRE-PROCESS cmd="set" data="ENRS_API_URL=http://127.0.0.1:4100"/>\n</include>\r\n' "${K}" > "${sb}/old.xml"
+  else
+    old_write_var "${sb}/old.xml" FS_INTERNAL_KEY "${K}"; old_write_var "${sb}/old.xml" ENRS_API_URL "http://127.0.0.1:4100"
+  fi
+  run_prepare "${sb}"; rc=$?
+  check "vars.xml shape '${shape}': prepare writes the same bytes as the old sed write_var (exit ${rc})" '[[ ${rc} -eq 0 ]] && cmp -s "${sb}/old.xml" "${V}"'
+done
 
 echo ""
 echo "RESULT: ${PASSED} passed, ${FAILED} failed"
