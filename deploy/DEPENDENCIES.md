@@ -169,7 +169,7 @@ Verify these in `deploy/.env` before running any deploy script:
 | Variable | Placeholder value | How to generate |
 |----------|-------------------|-----------------|
 | `INTERNAL_API_KEY` | `REPLACE_WITH_RANDOM_HEX_32` | `openssl rand -hex 32` |
-| `FS_ESL_PASSWORD` | contains `CHANGE_ME` | Choose a strong password |
+| `FS_ESL_PASSWORD` | contains `CHANGE_ME` (any case), or `ClueCon` | `openssl rand -hex 24` (16+ chars; only letters, digits and `. _ - + = / @ % : , ~`) |
 | `JWT_ACCESS_SECRET` | contains `CHANGE_ME` | `openssl rand -hex 32` |
 | `JWT_REFRESH_SECRET` | contains `CHANGE_ME` | `openssl rand -hex 32` |
 | `REDIS_PASSWORD` | contains `CHANGE_ME` | `openssl rand -hex 32` |

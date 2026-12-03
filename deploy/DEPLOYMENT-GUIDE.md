@@ -144,7 +144,7 @@ openssl rand -hex 32       # for JWT secrets and API keys
 | `CC_DB_PASSWORD` | Strong random password |
 | `ENRS_DB_PASSWORD` | Strong random password (cannot be "changeme") |
 | `REDIS_PASSWORD` | Strong random password |
-| `FS_ESL_PASSWORD` | Your FreeSWITCH ESL password (default is "ClueCon" — change it) |
+| `FS_ESL_PASSWORD` | At least 16 characters — generate with `openssl rand -hex 24`. "ClueCon" (the FreeSWITCH default) is refused |
 | `CC_JWT_SECRET` | 64-character random hex (`openssl rand -hex 32`) |
 | `JWT_ACCESS_SECRET` | 64-character random hex |
 | `JWT_REFRESH_SECRET` | 64-character random hex (different from ACCESS) |
@@ -267,11 +267,12 @@ sudo bash scripts/prepare-freeswitch.sh
 ```
 
 This script:
+- Asks Docker (`docker compose config`, starts nothing) which ESL password, `INTERNAL_API_KEY` and `ENRS_API_URL` the backends get, and stops without changing anything if they differ from `.env` (needs Docker with the compose plugin)
 - Updates `event_socket.conf.xml` with `FS_ESL_PASSWORD` from `.env`
 - Writes `FS_INTERNAL_KEY` and `ENRS_API_URL` into FreeSWITCH `vars.xml`
 - Reloads FreeSWITCH configuration if it is running
 
-**This script will fail and refuse to continue** if `FS_ESL_PASSWORD` is still `CHANGE_ME_esl_password`. Set the real value in `.env` first.
+**This script will fail and refuse to continue** if `FS_ESL_PASSWORD` is still the `CHANGE_ME` placeholder, is `ClueCon`, is shorter than 16 characters, or has characters other than letters, digits and `. _ - + = / @ % : , ~`. Generate one with `openssl rand -hex 24` and set it in `.env` first.
 
 After running, verify:
 ```bash
@@ -770,7 +771,7 @@ fs_cli -x "status"                # FreeSWITCH must be running
 **Common causes:**
 - FreeSWITCH is not running (`service freeswitch start`)
 - `event_socket.conf.xml` has a different password than `FS_ESL_PASSWORD` in `.env`
-- FreeSWITCH ESL is not listening on `127.0.0.1` or `0.0.0.0`
+- FreeSWITCH ESL listens only on `127.0.0.1` (right for backends on the same host, but Docker containers cannot reach it) — see `TROUBLESHOOTING.md` → "ESL from Docker"
 
 **Fix:**
 ```bash
@@ -816,7 +817,7 @@ Your `.env` has wrong variable names. Verify `.env` contains:
 
 Fix `.env`, then restart:
 ```bash
-docker compose restart enrs-backend cc-backend
+docker compose up -d --no-deps enrs-backend cc-backend   # restart would keep the old .env values
 ```
 
 The seed script runs again on restart and creates the account if it does not exist.
@@ -976,6 +977,8 @@ docker compose logs -f enrs-backend cc-backend
 ```
 
 Wait for "all migrations complete" in the logs before considering the upgrade done.
+
+> After pulling, run `bash scripts/validate-deployment.sh` (and `sudo bash scripts/prepare-freeswitch.sh` if it reports an ESL / vars.xml difference); quote `.env` values that contain spaces, e.g. `INITIAL_ADMIN_NAME="System Administrator"` — messages: `TROUBLESHOOTING.md` → ".env and Docker check messages".
 
 ---
 

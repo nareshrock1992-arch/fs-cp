@@ -17,7 +17,7 @@ The ENRS `validator.js` checks for specific weak-value strings (e.g. `CHANGE_ME_
 `docker-compose.yml` hardcodes `DB_SSL: "false"` for both backends. For deployments with PostgreSQL TLS (e.g. managed cloud DBs), this needs to be an `.env` variable: `DB_SSL=${DB_SSL:-false}`.
 
 **S-4: ESL listen-ip bound to 0.0.0.0**
-If Docker containers cannot reach `host.docker.internal:8021` (which can happen with some kernel/network configurations), the workaround is setting FreeSWITCH ESL to listen on `0.0.0.0`. This is correct per the ACL (`loopback.auto`) but more exposure than necessary. A targeted firewall rule (`ufw allow from 172.30.0.0/24 to any port 8021`) is the better fix.
+Docker containers cannot reach ESL on `127.0.0.1`, so a Docker install needs `listen-ip` `0.0.0.0`. Then exactly one `apply-inbound-acl` = `esl_clients` (loopback + `172.30.0.0/24`; `loopback.auto` alone refuses the containers) plus the firewall rules — see `TROUBLESHOOTING.md` → "ESL from Docker". Future: let `prepare-freeswitch.sh` set this up (changes live ESL access, needs owner approval).
 
 ---
 
