@@ -17,18 +17,24 @@ import { randomUUID }  from 'crypto';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { query, withTransaction } from '../db/pool.js';
+import { guardMedia } from './mediaDependencyService.js';
 import { originateCampaignCall } from './eslService.js';
 import { emitInternal } from './socketService.js';
+import { campaignTenant } from './eventTenant.js';
 import { config } from '../config/index.js';
 import { logger } from '../infrastructure/index.js';
 import { synthesize, PiperError } from './piperClient.js';
 import { fsConfig } from '../config/fsConfig.js';
+import { uniqueByDialTarget, maskIdentifier } from './contactIdentity.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const TICK_MS          = 1000;
 const ORIGINATE_TIMEOUT = 30;  // seconds before FreeSWITCH gives up on an outbound leg
 const STALE_DIALING_SEC = 90;  // reset 'dialing' rows stuck longer than this (crash recovery)
+// A repeated campaign-start for the same (configuration, recording file) within
+// this window is treated as a retry of the same request (see createCampaignByConfigId).
+const CAMPAIGN_REPLAY_WINDOW_MIN = 15;
 
 const RETRYABLE_CAUSES = new Set([
   'BUSY', 'USER_BUSY', 'NO_ANSWER', 'CALL_REJECTED',
@@ -59,7 +65,7 @@ export async function ensureCampaignTtsWav(campaignId, text) {
     logger.info({ module: 'campaignEngine', campaignId, wavPath: finalPath },
       'Campaign TTS WAV already exists — reusing');
     return finalPath;
-  } catch {}
+  } catch { /* no cached WAV yet; synthesize below */ }
 
   // In-process dedup: return the pending promise if another tick is already synthesizing
   if (ttsSynthesisMap.has(campaignId)) {
@@ -305,7 +311,17 @@ async function resolveDialTargets(contacts, cfg) {
     }
   }
 
-  return { resolved, skipped };
+  // One call per person per campaign: two contacts that resolve to the same normalised
+  // number (e.g. one contact's extension is another's mobile, or the same number written
+  // differently) produce a single destination. Retries of that destination are unchanged.
+  const { kept, dropped } = uniqueByDialTarget(resolved, (r) => r.phone_number);
+  if (dropped.length) {
+    logger.info({
+      module: 'campaignEngine', operation: 'resolveDialTargets', dropped: dropped.length,
+      contacts: dropped.map((r) => r.contact_id), numbers: dropped.map((r) => maskIdentifier(r.phone_number)),
+    }, 'Duplicate dial targets removed — each number is called once per campaign');
+  }
+  return { resolved: kept, skipped };
 }
 
 // ── In-memory state ───────────────────────────────────────────────────────────
@@ -420,7 +436,7 @@ export async function processCampaign(campaign) {
       [campaign.id]
     );
     if (started) {
-      emitInternal('enrs::campaign_started', { campaign_id: campaign.id });
+      emitInternal('enrs::campaign_started', { campaign_id: campaign.id }, campaignTenant(campaign.id));
       campaign.status = 'running';
     }
   }
@@ -559,7 +575,7 @@ export async function processCampaign(campaign) {
     campaign_id: campaign.id,
     dialing: dialing + destinations.length,
     ready: ready - destinations.length,
-  });
+  }, campaignTenant(campaign.id));
 }
 
 async function originateDestination(campaign, dest, callUuid, gatewayName, clid, playbackFile, messageText) {
@@ -585,8 +601,13 @@ async function originateDestination(campaign, dest, callUuid, gatewayName, clid,
     messageText:  messageText   || null,
     timeout:      ORIGINATE_TIMEOUT,
   }).catch(e => {
-    handleDestFailed(dest.id, campaign.id, 'ORIGINATE_ERROR', e.message)
-      .catch(err => logger.error({ module: 'campaignEngine', destId: dest.id, err }, 'handleDestFailed error after originate rejection'));
+    // Same outcome as before (failed, cause ORIGINATE_ERROR, no retry) — but only while the
+    // attempt is still dialing. The originate result can arrive AFTER CHANNEL_HANGUP has
+    // already scheduled a retry (e.g. "-ERR USER_BUSY" once the call ends); it used to mark
+    // the recipient failed and overwrite that retry. An answered attempt is left to its
+    // hangup event, which records it as delivered.
+    settleAttempt(callUuid, 'ORIGINATE_ERROR', e.message, { fromOriginate: true })
+      .catch(err => logger.error({ module: 'campaignEngine', destId: dest.id, err }, 'settle error after originate rejection'));
   });
 }
 
@@ -615,30 +636,77 @@ export async function onCallAnswer(callUuid) {
   emitInternal('enrs::campaign_call_answered', {
     campaign_id: dest.campaign_id,
     call_uuid:   callUuid,
-  });
+  }, campaignTenant(dest.campaign_id));
 }
 
 export async function onCallHangup(callUuid, cause) {
+  return settleAttempt(callUuid, cause, null);
+}
+
+// A failed attempt produces two events: CHANNEL_HANGUP (cause USER_BUSY, NO_ANSWER, ...)
+// and then the originate result "-ERR <same cause>". On the real switch the hangup always
+// arrived first (Cycle 5 staging), but the two were settled at the same moment and the
+// originate path, one query shorter, often won: the recipient was failed even though the
+// hangup had scheduled the configured retry. So the hangup is noted the moment its event
+// arrives (before any await) and, when there is one, it alone settles the attempt. The
+// originate result settles an attempt only when no channel was created and no hangup
+// follows (e.g. "-ERR SUBSCRIBER_ABSENT"): failed, ORIGINATE_ERROR, no retry, as before.
+const hangupSeen = new Map();             // call UUID → when its CHANNEL_HANGUP arrived
+const ORIGINATE_RESULT_GRACE_MS = 2000;   // wait for a hangup that arrives after the result
+const HANGUP_SEEN_TTL_MS = 10 * 60_000;
+function noteHangup(callUuid) {
+  hangupSeen.set(callUuid, Date.now());
+  if (hangupSeen.size > 1000) {
+    const cutoff = Date.now() - HANGUP_SEEN_TTL_MS;
+    for (const [uuid, at] of hangupSeen) if (at < cutoff) hangupSeen.delete(uuid);
+  }
+}
+
+// Settle one dial attempt exactly once. Every destination update below is a
+// compare-and-set on (id, call_uuid, in-flight status), and counters move only when
+// it succeeds, so a repeated hangup event, a hangup plus an originate rejection, or an
+// event that arrives after crash recovery re-queued the row changes nothing twice.
+export async function settleAttempt(callUuid, cause, errorMsg, { fromOriginate = false } = {}) {
+  if (!callUuid) return;
+  if (!fromOriginate) {
+    noteHangup(callUuid);
+  } else {
+    if (!hangupSeen.has(callUuid)) await new Promise((r) => setTimeout(r, ORIGINATE_RESULT_GRACE_MS));
+    if (hangupSeen.has(callUuid)) return;   // the hangup settles this attempt
+  }
   const { rows: [dest] } = await query(
-    `SELECT id, campaign_id, answered_at, attempt_count, max_attempts, status
-     FROM ens_campaign_destinations WHERE call_uuid = $1`,
+    `SELECT d.id, d.campaign_id, d.answered_at, d.attempt_count, d.max_attempts, d.status,
+            c.status AS campaign_status
+     FROM ens_campaign_destinations d
+     JOIN ens_campaigns c ON c.id = d.campaign_id
+     WHERE d.call_uuid = $1 AND d.status IN ('dialing','answered')`,
     [callUuid]
   );
-  if (!dest) return; // not a campaign call
+  if (!dest) return; // not a campaign call, or already settled
 
   const state       = getOrCreateState(dest.campaign_id);
   const wasAnswered = dest.answered_at != null || dest.status === 'answered';
+  if (fromOriginate && wasAnswered) return;   // delivered; the hangup event completes it
+  // A retry is scheduled only while the campaign can still dial (queued / running /
+  // paused, as before). After cancel or expiry the recipient gets the status that cancel
+  // ('skipped') or expiry ('expired') gives to recipients still queued at that moment,
+  // instead of a 'queued' row in a finished campaign that nothing will ever dial.
+  const campaignActive = ['queued', 'running', 'paused'].includes(dest.campaign_status);
+  const IN_FLIGHT = `id = $1 AND call_uuid = $2 AND status IN ('dialing','answered')`;
+  const retryable = RETRYABLE_CAUSES.has(cause) && dest.attempt_count < dest.max_attempts;
 
   if (wasAnswered) {
     // Successfully delivered.
     // dialing_count was already decremented in onCallAnswer (dialing→answered),
     // so it must NOT be decremented again here (answered→completed).
-    await query(
+    const { rows: [done] } = await query(
       `UPDATE ens_campaign_destinations
-       SET status = 'completed', hangup_cause = $2, completed_at = now(), updated_at = now()
-       WHERE id = $1`,
-      [dest.id, cause]
+       SET status = 'completed', hangup_cause = $3, completed_at = now(), updated_at = now()
+       WHERE ${IN_FLIGHT}
+       RETURNING id`,
+      [dest.id, callUuid, cause]
     );
+    if (!done) return;
     await query(
       `UPDATE ens_campaigns
        SET completed_count = completed_count + 1,
@@ -647,7 +715,26 @@ export async function onCallHangup(callUuid, cause) {
       [dest.campaign_id]
     );
     state.callTotal  = (state.callTotal  || 0) + 1;
-  } else if (RETRYABLE_CAUSES.has(cause) && dest.attempt_count < dest.max_attempts) {
+  } else if (retryable && !campaignActive) {
+    const finalStatus = dest.campaign_status === 'cancelled' ? 'skipped' : 'expired';
+    const { rows: [closed] } = await query(
+      `UPDATE ens_campaign_destinations
+       SET status = $4, hangup_cause = $3, call_uuid = null, updated_at = now()
+       WHERE ${IN_FLIGHT}
+       RETURNING id`,
+      [dest.id, callUuid, cause, finalStatus]
+    );
+    if (!closed) return;
+    const busyCol = BUSY_CAUSES.has(cause) ? 'busy_count' : 'no_answer_count';
+    await query(
+      `UPDATE ens_campaigns
+       SET ${busyCol}     = ${busyCol} + 1,
+           dialing_count  = GREATEST(0, dialing_count - 1),
+           updated_at     = now()
+       WHERE id = $1`,
+      [dest.campaign_id]
+    );
+  } else if (retryable) {
     // Schedule retry
     const { rows: [c] } = await query(
       `SELECT retry_interval_sec FROM ens_campaigns WHERE id = $1`,
@@ -655,14 +742,16 @@ export async function onCallHangup(callUuid, cause) {
     );
     const delay = c?.retry_interval_sec || 300;
 
-    await query(
+    const { rows: [requeued] } = await query(
       `UPDATE ens_campaign_destinations
-       SET status = 'queued', hangup_cause = $2,
-           next_attempt_at = now() + ($3 || ' seconds')::interval,
+       SET status = 'queued', hangup_cause = $3,
+           next_attempt_at = now() + ($4 || ' seconds')::interval,
            call_uuid = null, updated_at = now()
-       WHERE id = $1`,
-      [dest.id, cause, delay]
+       WHERE ${IN_FLIGHT}
+       RETURNING id`,
+      [dest.id, callUuid, cause, delay]
     );
+    if (!requeued) return;
     const busyCol = BUSY_CAUSES.has(cause) ? 'busy_count' : 'no_answer_count';
     await query(
       `UPDATE ens_campaigns
@@ -677,7 +766,8 @@ export async function onCallHangup(callUuid, cause) {
     if (BUSY_CAUSES.has(cause)) state.busyTotal = (state.busyTotal || 0) + 1;
     state.callTotal = (state.callTotal || 0) + 1;
   } else {
-    await handleDestFailed(dest.id, dest.campaign_id, cause, null);
+    const failed = await handleDestFailed(dest.id, dest.campaign_id, cause, errorMsg, callUuid);
+    if (!failed) return;
   }
 
   emitInternal('enrs::campaign_call_hangup', {
@@ -685,17 +775,21 @@ export async function onCallHangup(callUuid, cause) {
     call_uuid:   callUuid,
     cause,
     was_answered: wasAnswered,
-  });
+  }, campaignTenant(dest.campaign_id));
 }
 
-async function handleDestFailed(destId, campaignId, cause, errorMsg) {
-  await query(
+// Final failure of the attempt identified by callUuid. Returns false when another path
+// already settled it (nothing is changed or counted then).
+async function handleDestFailed(destId, campaignId, cause, errorMsg, callUuid) {
+  const { rows: [row] } = await query(
     `UPDATE ens_campaign_destinations
-     SET status = 'failed', hangup_cause = $2, error_message = $3,
+     SET status = 'failed', hangup_cause = $3, error_message = $4,
          completed_at = now(), call_uuid = null, updated_at = now()
-     WHERE id = $1`,
-    [destId, cause, errorMsg]
+     WHERE id = $1 AND call_uuid = $2 AND status IN ('dialing','answered')
+     RETURNING id`,
+    [destId, callUuid, cause, errorMsg]
   );
+  if (!row) return false;
   await query(
     `UPDATE ens_campaigns
      SET failed_count  = failed_count + 1,
@@ -704,6 +798,7 @@ async function handleDestFailed(destId, campaignId, cause, errorMsg) {
      WHERE id = $1`,
     [campaignId]
   );
+  return true;
 }
 
 // ── Campaign lifecycle helpers ────────────────────────────────────────────────
@@ -719,7 +814,7 @@ async function completeCampaign(campaignId) {
   );
   if (c) {
     campaignState.delete(campaignId);
-    emitInternal('enrs::campaign_completed', { campaign_id: campaignId, stats: c });
+    emitInternal('enrs::campaign_completed', { campaign_id: campaignId, stats: c }, campaignTenant(campaignId));
     logger.info({ module: 'campaignEngine', campaignId }, 'Campaign completed');
   }
 }
@@ -739,7 +834,7 @@ async function expireCampaign(campaignId) {
     [campaignId]
   );
   campaignState.delete(campaignId);
-  emitInternal('enrs::campaign_expired', { campaign_id: campaignId });
+  emitInternal('enrs::campaign_expired', { campaign_id: campaignId }, campaignTenant(campaignId));
   logger.info({ module: 'campaignEngine', campaignId }, 'Campaign expired');
 }
 
@@ -873,6 +968,35 @@ export async function createCampaignByConfigId({
   }
 
   return withTransaction(async (tq) => {
+    // Shared media locks (one sorted acquisition). messageAudioUrl is library
+    // media: rejected (409) if soft-deleted. recordingFile is a phone-recorded
+    // blast (Lua ens_blast_trigger: ENRS_REC_DIR/ens_<cfg>_<caller>_<ts>.wav),
+    // never library media: lock-only, never rejected.
+    await guardMedia(tq, { check: [messageAudioUrl], lockOnly: [recordingFile] });
+
+    // Idempotent replay. A phone-recorded blast is identified by its recording
+    // file (generated once per call). If the caller's HTTP request timed out
+    // after this transaction committed and Lua retries the SAME request, return
+    // the campaign that already exists instead of starting a second blast. The
+    // per-filename media lock taken above is held until commit, so concurrent
+    // identical requests serialise here: the second one sees the first's row.
+    if (recordingFile) {
+      const { rows: [existing] } = await tq(
+        `SELECT * FROM ens_campaigns
+          WHERE ens_configuration_id = $1 AND recording_file = $2
+            AND created_at > now() - ($3 || ' minutes')::interval
+          ORDER BY created_at DESC LIMIT 1`,
+        [configId, recordingFile, String(CAMPAIGN_REPLAY_WINDOW_MIN)]
+      );
+      if (existing) {
+        logger.warn({
+          module: 'campaignEngine', operation: 'createCampaignByConfigId',
+          campaignId: existing.id, configId, status: existing.status,
+        }, 'Duplicate campaign-start for the same recording — returning the existing campaign (no new blast)');
+        return { ...existing, idempotent_replay: true };
+      }
+    }
+
     const { rows: [campaign] } = await tq(
       `INSERT INTO ens_campaigns (
          ens_configuration_id, organization_id, triggered_by, triggered_via,
@@ -950,7 +1074,7 @@ export async function pauseCampaign(campaignId) {
     [campaignId]
   );
   if (!row) throw Object.assign(new Error('Campaign not found or not running'), { status: 404 });
-  emitInternal('enrs::campaign_paused', { campaign_id: campaignId });
+  emitInternal('enrs::campaign_paused', { campaign_id: campaignId }, campaignTenant(campaignId));
   return row;
 }
 
@@ -963,7 +1087,7 @@ export async function resumeCampaign(campaignId) {
     [campaignId]
   );
   if (!row) throw Object.assign(new Error('Campaign not found or not paused'), { status: 404 });
-  emitInternal('enrs::campaign_resumed', { campaign_id: campaignId });
+  emitInternal('enrs::campaign_resumed', { campaign_id: campaignId }, campaignTenant(campaignId));
   return row;
 }
 
@@ -984,7 +1108,7 @@ export async function cancelCampaign(campaignId) {
   );
   if (!row) throw Object.assign(new Error('Campaign not found or already finished'), { status: 404 });
   campaignState.delete(campaignId);
-  emitInternal('enrs::campaign_cancelled', { campaign_id: campaignId });
+  emitInternal('enrs::campaign_cancelled', { campaign_id: campaignId }, campaignTenant(campaignId));
   return row;
 }
 

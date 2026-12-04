@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isProtectedVarName } from '../utils/ivrProtectedVars.js';
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -31,16 +32,30 @@ const PlayNodeSchema = z.object({
 const SayNodeSchema = z.object({
   type:     z.literal('say'),
   text:     z.string().min(1).max(1000),
+  // Optional spoken fallback used when a ${variable} in `text` has no usable
+  // value at runtime (empty/garbage). Cosmetic personalization only.
+  fallback_text: z.string().max(1000).optional(),
   next:     nodeId,
   language: z.string().max(10).optional().default('en-US'),
   voice:    z.string().max(64).optional(),
+  // Optional per-node pause between sentences/lines (ms). Omitted → Piper service default.
+  sentence_silence_ms: z.number().int().min(0).max(5000).optional(),
 });
 
 // gather now supports: digit branches, _default catch-all, timeout, invalid
 // and optional variable_name so downstream condition nodes can read digits
 const GatherNodeSchema = z.object({
   type:                  z.literal('gather'),
-  branches:              z.record(z.string().max(16), nodeId).refine(
+  // v2 marker. New Menu/DTMF nodes carry config_version:2; nodes without it are
+  // treated as legacy (runtime legacy gate + legacy branch semantics preserved).
+  config_version:        z.literal(2).optional(),
+  // Explicit retry-handling mode. 'internal' = node owns the retry loop (exits to
+  // max_attempts_exceeded); 'external' = one attempt, failures route to the
+  // timeout/invalid graph branches. Absent = legacy behavior (gated by max_attempts).
+  retry_mode:            z.enum(['internal', 'external']).optional(),
+  // Key length must admit the longest reserved outcome key
+  // ('max_attempts_exceeded' = 21 chars) alongside digit keys and _default.
+  branches:              z.record(z.string().max(24), nodeId).refine(
     b => Object.keys(b).length >= 1,
     'gather node requires at least one branch'
   ),
@@ -53,10 +68,53 @@ const GatherNodeSchema = z.object({
   // Kept as string (not null) so the Lua handler's nil check works correctly.
   terminators:           z.string().max(4).optional().default(''),
   variable_name:         varName.optional().default('gather_result'),
-  prompt_source_type:    z.enum(['tts', 'audio']).optional().default('tts'),
+  // Interruptible pause (ms) after a retry prompt and before the menu replays,
+  // so re-prompts don't sound rushed. Configurable-retry path only.
+  reprompt_pause_ms:     z.number().int().min(0).max(5000).optional().default(700),
+  // Barge-in: first DTMF stops the prompt and is collected. Default on. Accepts
+  // boolean or the 'yes'/'no' the select stores (matches the retry toggles).
+  allow_barge_in:        z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+  prompt_source_type:    z.enum(['tts', 'audio', 'none']).optional().default('tts'),
   prompt_audio_file_id:  z.number().int().positive().optional(),
   prompt_text:           z.string().max(1000).optional(),
   prompt_audio_url:      localAudioUrl.optional(),
+
+  // ── Configurable retry model (OPT-IN) ──────────────────────────────────────
+  // Presence of max_attempts activates the new failure-reason-aware retry path
+  // in exec_gather. Absent → legacy behavior is preserved verbatim. All fields
+  // optional so legacy Gather JSON continues to validate unchanged.
+  max_attempts:            z.number().int().min(1).max(10).optional(),
+  // Retry toggles accept boolean or the 'yes'/'no' the select field stores.
+  retry_on_no_input:       z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+  retry_on_invalid_length: z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+  retry_on_invalid_option: z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+
+  // Replay the (single) menu prompt after the exception prompt before the next
+  // collection. Default ON in the executor (nil → true). Accepts boolean or
+  // 'yes'/'no'. Distinct from the exception prompt; reuses node.prompt_* — there
+  // is no second menu-prompt slot.
+  no_input_replay_menu:        z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+  invalid_length_replay_menu:  z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+  invalid_option_replay_menu:  z.union([z.boolean(), z.enum(['yes', 'no'])]).optional(),
+
+  // Per-reason retry prompt slots — each an independent TTS / Audio / None
+  // source. Language-neutral: the engine only reads source_type and plays.
+  // NOTE (R2): audio mode is satisfied ONLY by <slot>_audio_url. There is no
+  // audio_file_id → audio_url resolution in the runtime path, so these slots
+  // deliberately have no *_audio_file_id field (the media picker writes the
+  // /media/... value straight into *_audio_url).
+  no_input_source_type:        z.enum(['tts', 'audio', 'none']).optional(),
+  no_input_text:               z.string().max(1000).optional(),
+  no_input_audio_url:          localAudioUrl.optional(),
+  invalid_length_source_type:  z.enum(['tts', 'audio', 'none']).optional(),
+  invalid_length_text:         z.string().max(1000).optional(),
+  invalid_length_audio_url:    localAudioUrl.optional(),
+  invalid_option_source_type:  z.enum(['tts', 'audio', 'none']).optional(),
+  invalid_option_text:         z.string().max(1000).optional(),
+  invalid_option_audio_url:    localAudioUrl.optional(),
+  max_attempts_exceeded_source_type: z.enum(['tts', 'audio', 'none']).optional(),
+  max_attempts_exceeded_text:        z.string().max(1000).optional(),
+  max_attempts_exceeded_audio_url:   localAudioUrl.optional(),
 });
 
 const GotoNodeSchema = z.object({
@@ -80,6 +138,10 @@ const EnsNodeSchema = z.object({
 const ErsNodeSchema = z.object({
   type:                  z.literal('ers'),
   ers_configuration_id:  z.number().int().positive(),
+  // Responder tier. The executor reads node.group_type (defaulting to 'primary')
+  // and the /ers/incidents endpoint requires it — so it MUST be persisted, not
+  // stripped. Optional here: absent → runtime default 'primary'.
+  group_type:            z.enum(['primary', 'secondary']).optional(),
 });
 
 const HangupNodeSchema = z.object({
@@ -170,6 +232,31 @@ const WebhookNodeSchema = z.object({
   next:           nodeId,
 });
 
+// rest_api: synchronous external REST call proxied through the backend
+// (POST /internal/ivr/rest-call). The raw secret is NEVER stored here — only a
+// credential_name that references backend env vars. headers_template and
+// response_mappings are JSON-text fields parsed defensively by the proxy.
+const RestApiNodeSchema = z.object({
+  type:              z.literal('rest_api'),
+  method:            z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional().default('GET'),
+  url:               z.string().min(1).max(2048),
+  headers_template:  z.string().max(4000).optional(),
+  body_template:     z.string().max(8000).optional(),
+  auth_type:         z.enum([
+                       'none', 'api_key_header', 'api_key_query',
+                       'basic', 'bearer_static', 'oauth2_client_credentials',
+                     ]).optional().default('none'),
+  // credential_name references env vars only — no raw secret field exists here.
+  credential_name:   z.string().max(64).regex(/^[A-Za-z0-9_-]*$/, 'credential_name must be alphanumeric/underscore/hyphen').optional(),
+  auth_param_name:   z.string().max(64).optional(),
+  timeout_seconds:   z.number().int().min(1).max(15).optional().default(10),
+  response_mappings: z.string().max(4000).optional(),   // JSON array text, parsed by the proxy
+  branches:          z.record(z.string().max(24), nodeId).refine(
+                       b => Object.keys(b).length >= 1,
+                       'rest_api node requires at least one branch'
+                     ),
+});
+
 // ── Phase 5 emergency-scenario node types ─────────────────────────────────────
 // Connection fields deliberately reuse existing ref names (branches / next /
 // true_node / false_node) so refsOf() and the canvas port strategies work
@@ -247,27 +334,130 @@ const EnsPlaybackNodeSchema = z.object({
 //   AnyNodeSchema      — adds cross-field semantic validation via superRefine.
 //                        Used by validateGraph and publishFlow.
 
+// Base fields available on EVERY node type (Genericity Rule). Purely cosmetic
+// authoring/display metadata — never read by the Lua/XML generator and never
+// affecting call execution. Merged into every node schema via .extend() below
+// so the field is explicitly accepted and length-bounded (not relying on
+// implicit strip-mode / raw-graph persistence).
+const BASE_NODE_FIELDS = {
+  description: z.string().max(500).optional(),
+  // Administrator's node name (canvas title, destination lists). Cosmetic: never
+  // read by the Lua/XML generators. Without it the save step dropped the name.
+  nickname:    z.string().max(200).optional(),
+};
+
+// Queue Eligibility decision node (Phase 2). Fixed outcome branch set; branches
+// map outcome keys → target node ids (validated like other branch nodes).
+const QueueEligibilityNodeSchema = z.object({
+  type:            z.literal('queue_eligibility'),
+  queue:           z.string().min(1).max(255),
+  timeout_seconds: z.number().int().min(1).max(15).optional(),
+  branches:        z.record(z.string(), nodeId),
+});
+
+// Queue Wait — bounded pre-transfer eligibility wait (Phase 1). Reuses the same
+// read-only eligibility endpoint as queue_eligibility at runtime; this schema
+// only validates the node's own config. queue is REQUIRED (never inherited);
+// max_wait_seconds is a positive bounded deadline; timing fields are bounded
+// server-side (not UI-only). Cross-field source_type↔asset rules in superRefine.
+const QueueWaitNodeSchema = z.object({
+  type:                      z.literal('queue_wait'),
+  queue:                     z.string().min(1).max(255),
+  max_wait_seconds:          z.number().int().min(5).max(3600),
+  recheck_interval_seconds:  z.number().int().min(1).max(60).optional(),
+  check_timeout_seconds:     z.number().int().min(1).max(15).optional(),
+  hold_source_type:          z.enum(['none', 'audio', 'tts']).optional(),
+  hold_audio_url:            localAudioUrl.optional(),
+  hold_prompt_text:          z.string().max(1000).optional(),
+  announcement_source_type:  z.enum(['none', 'audio', 'tts']).optional(),
+  announcement_audio_url:    localAudioUrl.optional(),
+  announcement_text:         z.string().max(1000).optional(),
+  announcement_every_seconds: z.number().int().min(0).max(3600).optional(),
+  // Per-reason business policy. Recoverable reasons: wait|overflow. Structural
+  // reasons: error|overflow (never "wait" — a missing/empty queue can't resolve).
+  // All optional: an absent field means legacy/default behavior (see Lua + docs).
+  policy_no_available_agents: z.enum(['wait', 'overflow']).optional(),
+  policy_all_agents_paused:   z.enum(['wait', 'overflow']).optional(),
+  policy_no_agents_logged_in: z.enum(['wait', 'overflow']).optional(),
+  policy_no_members:          z.enum(['error', 'overflow']).optional(),
+  policy_queue_not_found:     z.enum(['error', 'overflow']).optional(),
+  branches:                  z.record(z.string(), nodeId),
+});
+
 export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
-  PlayNodeSchema,         // ZodObject ✓
-  SayNodeSchema,          // ZodObject ✓
-  GatherNodeSchema,       // ZodObject ✓  (refine is on the branches field, not the outer object)
-  GotoNodeSchema,         // ZodObject ✓
-  EnsNodeSchema,          // ZodObject ✓
-  ErsNodeSchema,          // ZodObject ✓
-  HangupNodeSchema,       // ZodObject ✓
-  ConditionNodeSchema,    // ZodObject ✓
-  RecordMessageNodeSchema,// ZodObject ✓
-  SetVariableNodeSchema,  // ZodObject ✓
-  TransferNodeSchema,     // ZodObject ✓
-  WebhookNodeSchema,      // ZodObject ✓
-  ErsRingAllNodeSchema,       // ZodObject ✓
-  ErsOverflowCheckNodeSchema, // ZodObject ✓  (refine is on the branches field)
-  ErsOverflowWaitNodeSchema,  // ZodObject ✓
-  EnsBlastRecordNodeSchema,   // ZodObject ✓
-  EnsPlaybackNodeSchema,      // ZodObject ✓
+  PlayNodeSchema.extend(BASE_NODE_FIELDS),          // ZodObject ✓
+  SayNodeSchema.extend(BASE_NODE_FIELDS),           // ZodObject ✓
+  GatherNodeSchema.extend(BASE_NODE_FIELDS),        // ZodObject ✓  (refine is on the branches field, not the outer object)
+  GotoNodeSchema.extend(BASE_NODE_FIELDS),          // ZodObject ✓
+  EnsNodeSchema.extend(BASE_NODE_FIELDS),           // ZodObject ✓
+  ErsNodeSchema.extend(BASE_NODE_FIELDS),           // ZodObject ✓
+  HangupNodeSchema.extend(BASE_NODE_FIELDS),        // ZodObject ✓
+  ConditionNodeSchema.extend(BASE_NODE_FIELDS),     // ZodObject ✓
+  RecordMessageNodeSchema.extend(BASE_NODE_FIELDS), // ZodObject ✓
+  SetVariableNodeSchema.extend(BASE_NODE_FIELDS),   // ZodObject ✓
+  TransferNodeSchema.extend(BASE_NODE_FIELDS),      // ZodObject ✓
+  WebhookNodeSchema.extend(BASE_NODE_FIELDS),       // ZodObject ✓
+  RestApiNodeSchema.extend(BASE_NODE_FIELDS),        // ZodObject ✓
+  ErsRingAllNodeSchema.extend(BASE_NODE_FIELDS),        // ZodObject ✓
+  ErsOverflowCheckNodeSchema.extend(BASE_NODE_FIELDS),  // ZodObject ✓  (refine is on the branches field)
+  ErsOverflowWaitNodeSchema.extend(BASE_NODE_FIELDS),   // ZodObject ✓
+  EnsBlastRecordNodeSchema.extend(BASE_NODE_FIELDS),    // ZodObject ✓
+  EnsPlaybackNodeSchema.extend(BASE_NODE_FIELDS),       // ZodObject ✓
+  QueueEligibilityNodeSchema.extend(BASE_NODE_FIELDS),  // ZodObject ✓
+  QueueWaitNodeSchema.extend(BASE_NODE_FIELDS),         // ZodObject ✓
 ]);
 
-export const AnyNodeSchema = AnyNodeSchemaDraft.superRefine((node, ctx) => {
+// Publish-time rules for values that reach SIPCommunication commands. These are not in
+// the per-type schemas, so a draft that breaks them still saves and the designer shows
+// the error at Validate / Publish. Kept as narrow as the risk: anything that could work
+// before still publishes, except the inline dialplan (runs arbitrary applications, also
+// when named as the destination's dialplan word) and protected variable names.
+// Already-published flows are listed by scripts/ivr-compat-report.js; Deploy of such a
+// version reports these rules as warnings instead (validateGraph alreadyPublished).
+const WHITESPACE_RE = /\s/;
+
+function checkSecurityRules(node, ctx) {
+  const issue = (path, message) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+  const writes = [];
+  if (node.type === 'set_variable') writes.push(['variable', node.variable]);
+  if (node.type === 'gather') writes.push(['variable_name', node.variable_name]);
+  if (node.type === 'record_message') writes.push(['variable_name', node.variable_name]);
+  if (node.type === 'rest_api' && node.response_mappings) {
+    let mappings;
+    try { mappings = JSON.parse(node.response_mappings); } catch { mappings = null; }
+    if (Array.isArray(mappings)) {
+      for (const m of mappings) if (m && typeof m.variable_name === 'string') writes.push(['response_mappings', m.variable_name]);
+    }
+  }
+  for (const [field, name] of writes) {
+    if (name !== undefined && isProtectedVarName(name)) {
+      issue(field, `"${name}" is a protected channel variable (SIPCommunication runs its value as a command, or it is the call UUID) — choose another name`);
+    }
+  }
+  if (node.type === 'transfer') {
+    if (String(node.dialplan ?? 'XML').trim().toLowerCase() === 'inline') {
+      issue('dialplan', '"inline" is not allowed — it runs arbitrary applications; use XML (the default)');
+    }
+    // The transfer argument is "<destination> <dialplan> <context>", split on whitespace, so a
+    // destination written as "1001 XML public" picks its own dialplan and context. That keeps
+    // working; only naming "inline" that way is refused, as it would bypass the rule above.
+    const words = String(node.destination ?? '').split(WHITESPACE_RE).filter(Boolean);
+    if (words.length > 1 && words[1].toLowerCase() === 'inline') {
+      issue('destination', '"inline" is not allowed as the dialplan word of the destination — it runs arbitrary applications');
+    }
+  }
+}
+
+// The same rules as plain messages, for the compatibility report on stored flows.
+export function nodeSecurityIssues(node) {
+  const out = [];
+  checkSecurityRules(node || {}, { addIssue: ({ path, message }) => out.push(`${path?.[0] ?? 'node'}: ${message}`) });
+  return out;
+}
+
+// The per-node rules that applied before the security rules above. A version published
+// earlier passed these, so Deploy re-checks it with them (see validateGraph).
+function nodeRules(node, ctx) {
   if (node.type === 'gather') {
     const minD = node.min_digits ?? 1;
     const maxD = node.max_digits ?? 1;
@@ -276,6 +466,48 @@ export const AnyNodeSchema = AnyNodeSchemaDraft.superRefine((node, ctx) => {
         code: z.ZodIssueCode.custom,
         message: `min_digits (${minD}) must not exceed max_digits (${maxD})`,
       });
+    }
+    // R1 — explicit new-mode opt-in contract. The configurable retry model is
+    // activated ONLY by max_attempts. If any configurable field is supplied
+    // without max_attempts, fail loudly rather than silently falling back to
+    // legacy (which would ignore those fields). Legacy fields are NOT listed
+    // here, so a genuinely legacy node is unaffected.
+    const configurableFields = [
+      'retry_on_no_input', 'retry_on_invalid_length', 'retry_on_invalid_option',
+      'no_input_source_type', 'no_input_text', 'no_input_audio_url',
+      'invalid_length_source_type', 'invalid_length_text', 'invalid_length_audio_url',
+      'invalid_option_source_type', 'invalid_option_text', 'invalid_option_audio_url',
+      'max_attempts_exceeded_source_type', 'max_attempts_exceeded_text', 'max_attempts_exceeded_audio_url',
+    ];
+    if (node.max_attempts === undefined) {
+      const present = configurableFields.filter(f => node[f] !== undefined);
+      if (present.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `configurable retry fields (${present.join(', ')}) require max_attempts to be set — set max_attempts to enable configurable retry behavior, or remove these fields to use legacy Gather`,
+        });
+      }
+    }
+    // R2 — per-reason prompt slots: source=audio needs <slot>_audio_url (audio_file_id
+    // is NOT accepted, as there is no runtime file_id → url resolution); source=tts
+    // needs non-empty text; source=none (or unset) needs nothing. No hidden fallback.
+    for (const slot of ['no_input', 'invalid_length', 'invalid_option', 'max_attempts_exceeded']) {
+      const st = node[`${slot}_source_type`];
+      if (st === 'audio' && (!node[`${slot}_audio_url`] || String(node[`${slot}_audio_url`]).trim() === '')) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${slot}_source_type=audio requires ${slot}_audio_url` });
+      }
+      if (st === 'tts' && (!node[`${slot}_text`] || String(node[`${slot}_text`]).trim() === '')) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${slot}_source_type=tts requires ${slot}_text` });
+      }
+    }
+  }
+  if (node.type === 'rest_api') {
+    const at = node.auth_type ?? 'none';
+    if (at !== 'none' && (!node.credential_name || node.credential_name.trim() === '')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `auth_type "${at}" requires credential_name (references backend env vars; never the raw secret)` });
+    }
+    if ((at === 'api_key_header' || at === 'api_key_query') && (!node.auth_param_name || node.auth_param_name.trim() === '')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `auth_type "${at}" requires auth_param_name (the header or query-param name for the API key)` });
     }
   }
   if (node.type === 'play') {
@@ -327,6 +559,27 @@ export const AnyNodeSchema = AnyNodeSchemaDraft.superRefine((node, ctx) => {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'goodbye_source_type=tts requires goodbye_text' });
     }
   }
+  if (node.type === 'queue_wait') {
+    // Hold / announcement source must have the matching asset; and an
+    // announcement source is pointless without a positive cadence.
+    const hs = node.hold_source_type ?? 'none';
+    if (hs === 'audio' && !node.hold_audio_url) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'hold_source_type=audio requires hold_audio_url' });
+    }
+    if (hs === 'tts' && (!node.hold_prompt_text || String(node.hold_prompt_text).trim() === '')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'hold_source_type=tts requires hold_prompt_text' });
+    }
+    const as = node.announcement_source_type ?? 'none';
+    if (as === 'audio' && !node.announcement_audio_url) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'announcement_source_type=audio requires announcement_audio_url' });
+    }
+    if (as === 'tts' && (!node.announcement_text || String(node.announcement_text).trim() === '')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'announcement_source_type=tts requires announcement_text' });
+    }
+    if (as !== 'none' && !(node.announcement_every_seconds > 0)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'an announcement source requires announcement_every_seconds > 0 (cadence)' });
+    }
+  }
   if (node.type === 'ens_blast_record') {
     const pinSt  = node.pin_prompt_source_type  ?? 'tts';
     const recSt  = node.record_prompt_source_type ?? 'tts';
@@ -337,13 +590,19 @@ export const AnyNodeSchema = AnyNodeSchemaDraft.superRefine((node, ctx) => {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'record_prompt_source_type=audio requires record_prompt_audio_url' });
     }
   }
+}
+
+export const AnyNodeSchema = AnyNodeSchemaDraft.superRefine((node, ctx) => {
+  checkSecurityRules(node, ctx);
+  nodeRules(node, ctx);
 });
+export const PublishedNodeSchema = AnyNodeSchemaDraft.superRefine(nodeRules);
 
 // ── Full graph schema (used for publish — requires ≥1 node) ──────────────────
 
-export const GraphSchema = z.object({
+const graphSchemaOf = (nodeSchema) => z.object({
   entry_node_id: nodeId,
-  nodes:         z.record(nodeId, AnyNodeSchema).refine(
+  nodes:         z.record(nodeId, nodeSchema).refine(
     n => Object.keys(n).length >= 1,
     'graph must have at least one node'
   ),
@@ -351,6 +610,8 @@ export const GraphSchema = z.object({
   g => g.nodes[g.entry_node_id] !== undefined,
   { message: 'entry_node_id must reference an existing node', path: ['entry_node_id'] }
 );
+export const GraphSchema = graphSchemaOf(AnyNodeSchema);
+export const PublishedGraphSchema = graphSchemaOf(PublishedNodeSchema);
 
 // ── Draft graph schema (used for save — allows empty canvas) ─────────────────
 // Accepts entry_node_id = '' and nodes = {} so the user can save after deleting
@@ -376,10 +637,19 @@ export const UpdateFlowSchema = z.object({
   description:  z.string().max(1000).optional(),
   graph:        DraftGraphSchema.optional(),
   is_test_flow: z.boolean().optional(),
+  // Draft conflict check (KF-26 follow-up): fingerprint of the draft the client last
+  // loaded or saved (`draft_hash`). When sent, the save is refused with 409
+  // DRAFT_CONFLICT if the stored draft has changed since. Optional: clients that do
+  // not send it keep the previous behaviour.
+  expected_draft_hash: z.string().regex(/^[0-9a-f]{32}$/, 'expected_draft_hash must be an md5 hex string').optional(),
 });
 
 export const PublishFlowSchema = z.object({
   change_notes: z.string().max(500).optional(),
+  // KF-31: fingerprint of the draft the publishing tab shows. When sent, publish is
+  // refused with 409 DRAFT_CONFLICT if the stored draft differs. Optional: clients
+  // that do not send it keep the previous behaviour.
+  expected_draft_hash: z.string().regex(/^[0-9a-f]{32}$/, 'expected_draft_hash must be an md5 hex string').optional(),
 });
 
 export const BindFlowSchema = z.object({

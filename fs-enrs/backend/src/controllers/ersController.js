@@ -1,8 +1,12 @@
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
+import { guardedQuery } from '../services/mediaDependencyService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { confList, confKick, confMute, confUnmute, confPlay } from '../services/eslService.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
+import { isEslToken } from '../middleware/conferenceAccess.js';
+import { logger } from '../infrastructure/index.js';
+import { findIdentityMatches, classifyIdentity, isIdentityViolation, legacyMobileMatch, IDENTITY_LOCK, OTHER_ORG_MESSAGE, CONFLICT_MESSAGE } from '../services/contactIdentity.js';
 
 const str    = (max) => z.string().max(max).optional().nullable();
 
@@ -240,7 +244,7 @@ export const createConfiguration = asyncHandler(async (req, res) => {
   const tenantId = requireTenantForWrite(req);
   await validateGatewayTenant(d.sip_gateway_id, tenantId);
 
-  const { rows } = await query(
+  const { rows } = await guardedQuery([d.queue_announcement_audio, d.queue_hold_audio, d.queue_music_path])(
     `INSERT INTO ers_configurations (
        organization_id, tenant_id, name, description,
        primary_bridge_number, secondary_bridge_number, conference_profile,
@@ -306,7 +310,7 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
   //   key present, null     → explicitly clear to NULL   (CASE returns $43 = null)
   const gatewayOverrideInBody = Object.prototype.hasOwnProperty.call(req.body, 'gateway_override');
 
-  const { rows } = await query(
+  const { rows } = await guardedQuery([d.queue_announcement_audio, d.queue_hold_audio, d.queue_music_path])(
     `UPDATE ers_configurations SET
        name                         = COALESCE($2,  name),
        description                  = COALESCE($3,  description),
@@ -404,9 +408,9 @@ export const deleteConfiguration = asyncHandler(async (req, res) => {
 //
 // Spec: "user list updated by invoking API." Upserts {name, extension,
 // mobile} rows into emergency_contacts and links them to a responder
-// group (which ENS configs and ERS tiers both reference). Match key is
-// the mobile number (last-9-digit normalized) — the same identity rule
-// the rest of the system uses for callers.
+// group (which ENS configs and ERS tiers both reference). Contacts are matched
+// by normalised extension / mobile number with the platform-wide identity rules
+// of services/contactIdentity.js (one number = one contact).
 
 const BroadcastUsersSchema = z.object({
   organization_id:  z.number().int().positive(),
@@ -424,7 +428,7 @@ export const upsertBroadcastUsers = asyncHandler(async (req, res) => {
   // Verify the target organization belongs to the caller's tenant.
   const tenantId = effectiveTenantId(req);
   const { rows: [org] } = await query(
-    `SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL
+    `SELECT id, tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL
        AND ($2::int IS NULL OR tenant_id = $2)`,
     [d.organization_id, tenantId]
   );
@@ -447,27 +451,47 @@ export const upsertBroadcastUsers = asyncHandler(async (req, res) => {
       groupId = g.id;
     }
 
+    // Contact identity: the platform-wide rules of services/contactIdentity.js (the same
+    // as POST /contacts and the import). Same organization → update; another
+    // organization's identifier or a split match → that user is rejected (reported).
+    await tq(IDENTITY_LOCK);
     let created = 0, updated = 0;
-    for (const user of d.users) {
+    const rejected = [];
+    for (const [index, user] of d.users.entries()) {
       const [firstName, ...rest] = user.name.trim().split(/\s+/);
       const lastName = rest.join(' ') || '-';
-      const last9 = user.mobile.replace(/\D/g, '').slice(-9);
 
-      const { rows: [existing] } = await tq(
-        `SELECT id FROM emergency_contacts
-         WHERE organization_id = $1 AND deleted_at IS NULL
-           AND RIGHT(REGEXP_REPLACE(mobile_number, '[^0-9]', '', 'g'), 9) = $2`,
-        [d.organization_id, last9]
-      );
+      let cls = classifyIdentity(
+        await findIdentityMatches(tq, { extension: user.extension ?? null, mobile: user.mobile }), d.organization_id);
+      if (cls.kind === 'other_organization' || cls.kind === 'conflict') {
+        rejected.push({ index, error: cls.kind === 'other_organization' ? OTHER_ORG_MESSAGE[cls.field] : CONFLICT_MESSAGE });
+        continue;
+      }
+      if (cls.kind === 'new') {
+        // Compatibility with this API's original match key: a contact of this organization
+        // whose mobile ends in the same 9 digits (e.g. 0501234567 vs +966501234567) is the
+        // same user — unless both numbers carry different country codes (legacyMobileMatch).
+        // Safe for uniqueness: neither identifier is held by any contact.
+        const last9 = user.mobile.replace(/\D/g, '').slice(-9);
+        const { rows: candidates } = await tq(
+          `SELECT id, mobile_number FROM emergency_contacts
+           WHERE organization_id = $1 AND deleted_at IS NULL
+             AND RIGHT(REGEXP_REPLACE(mobile_number, '[^0-9]', '', 'g'), 9) = $2
+           ORDER BY id`,
+          [d.organization_id, last9]
+        );
+        const legacy = candidates.find((c) => legacyMobileMatch(c.mobile_number, user.mobile));
+        if (legacy) cls = { kind: 'update', contact: legacy, matchedBy: 'mobile' };
+      }
 
       let contactId;
-      if (existing) {
+      if (cls.kind === 'update') {
         const { rows: [c] } = await tq(
           `UPDATE emergency_contacts
            SET first_name = $2, last_name = $3, extension_number = COALESCE($4, extension_number),
-               is_active = true, updated_at = now()
+               mobile_number = $5, is_active = true, updated_at = now()
            WHERE id = $1 RETURNING id`,
-          [existing.id, firstName, lastName, user.extension ?? null]
+          [cls.contact.id, firstName, lastName, user.extension ?? null, user.mobile]
         );
         contactId = c.id;
         updated++;
@@ -489,8 +513,26 @@ export const upsertBroadcastUsers = asyncHandler(async (req, res) => {
       );
     }
 
-    return { group_id: groupId, created, updated };
+    return { group_id: groupId, created, updated, rejected };
+  }).catch((err) => {
+    if (isIdentityViolation(err)) {
+      throw Object.assign(new Error('An extension or mobile number was just assigned to another contact; try again'), { status: 409 });
+    }
+    throw err;
   });
+
+  // Audit summary (counts only), same convention as the contacts import.
+  try {
+    await query(
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+       VALUES ($1, 'contacts_imported', 'emergency_contact', NULL, $2)`,
+      [req.user?.id ?? null, JSON.stringify({ role: req.user?.role ?? null, scope_tenant_id: tenantId,
+        tenant_id: org.tenant_id, organization_id: d.organization_id, source: 'ers_broadcast_users',
+        total_rows: d.users.length, inserted: summary.created, updated: summary.updated, conflicts: summary.rejected.length })]
+    );
+  } catch (err) {
+    logger.error({ module: 'contacts', action: 'contacts_imported', err: err.message }, 'Contact audit failed');
+  }
 
   res.json({ success: true, ...summary, total: d.users.length });
 });
@@ -782,7 +824,7 @@ export const cancelQueuedIncident = asyncHandler(async (req, res) => {
 
     try {
       const { emitInternal } = await import('../services/socketService.js');
-      emitInternal('enrs::ers_incident_ended', { incident_uuid: uuid, ended_at: new Date().toISOString(), status: 'CANCELLED' });
+      emitInternal('enrs::ers_incident_ended', { incident_uuid: uuid, ended_at: new Date().toISOString(), status: 'CANCELLED' }, incident.tenant_id);
     } catch (err) {
       console.warn('[ers] cancelQueuedIncident socket emit failed:', err.message);
     }
@@ -794,24 +836,9 @@ export const cancelQueuedIncident = asyncHandler(async (req, res) => {
 
 // ── Conference control — live member list ─────────────────────────────────────
 
-// Verify a conference room belongs to an active incident owned by the caller's tenant.
-async function verifyConferenceRoom(room, tenantId) {
-  if (tenantId === null) return; // SUPER_ADMIN
-  const { rows: [inc] } = await query(
-    `SELECT i.id FROM ers_incidents i
-     JOIN ers_configurations e ON e.id = i.ers_configuration_id
-     WHERE i.conference_room = $1 AND i.deleted_at IS NULL
-       AND e.tenant_id = $2
-     LIMIT 1`,
-    [room, tenantId]
-  );
-  if (!inc) throw Object.assign(new Error('Conference room not found or not accessible'), { status: 404 });
-}
 
 export const getConferenceMembers = asyncHandler(async (req, res) => {
   const { room } = req.params;
-  const confTenantId = effectiveTenantId(req);
-  await verifyConferenceRoom(room, confTenantId);
   const members = await confList(room);
   // Enrich with DB responder data where possible
   const numbers = members.map(m => m.callerNum).filter(Boolean);
@@ -852,9 +879,8 @@ export const getConferenceMembers = asyncHandler(async (req, res) => {
 
 export const kickConferenceMember = asyncHandler(async (req, res) => {
   const { room } = req.params;
-  await verifyConferenceRoom(room, effectiveTenantId(req));
   const { member_id } = req.body;
-  if (!member_id) return res.status(400).json({ error: 'member_id required' });
+  if (!/^\d{1,10}$/.test(String(member_id ?? ''))) return res.status(400).json({ error: 'member_id must be a number' });
   await confKick(room, member_id);
   res.json({ ok: true, room, member_id });
 });
@@ -863,9 +889,8 @@ export const kickConferenceMember = asyncHandler(async (req, res) => {
 
 export const muteConferenceMember = asyncHandler(async (req, res) => {
   const { room } = req.params;
-  await verifyConferenceRoom(room, effectiveTenantId(req));
   const { member_id, muted } = req.body;
-  if (!member_id) return res.status(400).json({ error: 'member_id required' });
+  if (!/^\d{1,10}$/.test(String(member_id ?? ''))) return res.status(400).json({ error: 'member_id must be a number' });
   if (muted) {
     await confMute(room, member_id);
   } else {
@@ -878,9 +903,8 @@ export const muteConferenceMember = asyncHandler(async (req, res) => {
 
 export const playConferenceAudio = asyncHandler(async (req, res) => {
   const { room } = req.params;
-  await verifyConferenceRoom(room, effectiveTenantId(req));
   const { audio_path } = req.body;
-  if (!audio_path) return res.status(400).json({ error: 'audio_path required' });
+  if (!isEslToken(audio_path)) return res.status(400).json({ error: 'audio_path required (one file path, no spaces)' });
   await confPlay(room, audio_path);
   res.json({ ok: true, room, audio_path });
 });

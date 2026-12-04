@@ -84,7 +84,7 @@ local function exec_play(s, node)
     -- The variable is written by a Record node or set_variable node
     -- earlier in the flow (e.g. recorded_file_path).
     local var_name = node.audio_variable or "recorded_file_path"
-    local var_val  = s:getVariable(var_name) or ""
+    local var_val  = no_api_expand(s:getVariable(var_name) or "")
     f = var_val ~= "" and var_val or nil
     if not f then
       freeswitch.consoleLog("WARN", "[ivr_executor] play: variable '" .. var_name .. "' is empty — skipping audio\\n")
@@ -110,13 +110,32 @@ end`,
     summaryTemplate: '"${text}"',
     configSchema: [
       { key: 'text', label: 'Text to speak', fieldType: 'textarea', required: true, placeholder: 'Please press 1 for emergency…' },
+      {
+        key: 'fallback_text', label: 'Fallback text (when a variable is missing)', fieldType: 'textarea',
+        placeholder: 'Welcome to Yasref IT Helpdesk.',
+        hint: 'Spoken instead of the main text when a ${variable} it references has no usable value (empty, or a carrier token like "anonymous", "unknown", "private number", "caller id blocked"). Leave blank to always speak the main text.',
+      },
       { key: 'language', label: 'Language', fieldType: 'select', options: ['en-US','en-AU','en-GB','es-ES','fr-FR','de-DE'].map(l => ({ value: l, label: l })) },
       { key: 'voice', label: 'Voice (optional)', fieldType: 'text', placeholder: 'Joanna' },
+      {
+        key: 'sentence_silence_ms', label: 'Pause between sentences (ms)', fieldType: 'number', min: 0, max: 5000,
+        hint: 'Silence inserted between sentences/lines so multi-line text is not read as one run-on sentence. Leave blank to use the server default (PIPER_SENTENCE_SILENCE_MS).',
+      },
       { key: 'next', label: 'Next Node', fieldType: 'node_ref', required: true, hint: 'Node to go to after speaking' },
     ],
     luaHandler: `
 local function exec_say(s, node)
-  speak(s, interp(s, node.text))
+  -- Legacy path: unchanged behavior when no fallback_text is configured.
+  if node.fallback_text == nil or node.fallback_text == "" then
+    speak(s, interp(s, node.text), node.sentence_silence_ms)
+    return node.next
+  end
+  -- New path: personalize with graceful fallback when a referenced variable
+  -- (e.g. caller_id_name) has no usable value. Logs referenced var NAMES and a
+  -- fallback-used flag only — never the resolved value (governance O-7).
+  local text, used_fallback = render_with_fallback(s, node.text, node.fallback_text)
+  freeswitch.consoleLog("INFO", "[ivr_executor] say: vars=" .. vars_referenced(node.text) .. " fallback_used=" .. tostring(used_fallback) .. "\\n")
+  speak(s, text, node.sentence_silence_ms)
   return node.next
 end`,
     apiEndpoint: null,
@@ -130,7 +149,21 @@ end`,
     category: 'Input',
     description: 'Collect DTMF digits',
     ports: 'branches',
-    summaryTemplate: 'max ${max_digits} digit · ${timeout_seconds}s',
+    // Digit branch keys are author-defined (dynamic). These are RESERVED outcome
+    // ports shown by name so the exhaustion route can be wired without leaving the
+    // node. `digitBranches: true` tells the branch editor to KEEP the
+    // "+ Add digit branch" affordance in addition to these reserved keys — unlike
+    // rest_api, whose branchKeys are a fixed, complete set.
+    branchKeys: ['max_attempts_exceeded'],
+    digitBranches: true,
+    summaryTemplate: 'Collect ${max_digits} digit(s) · ${timeout_seconds}s',
+    portLabels: {
+      // v2 user-facing labels — "_default" is surfaced as the Continue / valid-input
+      // output; the raw "_default" key is never shown to the designer.
+      timeout: 'No input', invalid: 'Invalid', _default: 'Continue', max_attempts_exceeded: 'Max attempts',
+      // Shown as graph exits only when the matching retry is disabled.
+      no_input: 'No input', invalid_length: 'Invalid length', invalid_option: 'Invalid option',
+    },
     configSchema: [
       {
         key: 'variable_name', label: 'Variable Name', fieldType: 'mono_text',
@@ -139,7 +172,7 @@ end`,
       },
       {
         key: 'min_digits', label: 'Minimum Digits', fieldType: 'number', min: 1, max: 11,
-        hint: 'Fewest digits accepted before the input is considered complete. FreeSWITCH re-prompts (up to 3 tries) until this minimum is met. Example: 4 for a 4-digit PIN.',
+        hint: 'Fewest digits accepted before the input is considered complete. The system re-prompts (up to 3 tries) until this minimum is met. Example: 4 for a 4-digit PIN.',
       },
       {
         key: 'max_digits', label: 'Maximum Digits', fieldType: 'number', min: 1, max: 11,
@@ -160,15 +193,16 @@ end`,
       },
       {
         key: 'inter_digit_timeout', label: 'Inter-digit timeout (seconds)', fieldType: 'number', min: 0, max: 30,
-        hint: 'Maximum seconds allowed between consecutive digits. Defaults to 2s. Set to 0 to use FreeSWITCH\'s built-in default. Applies to audio prompt path.',
+        hint: 'Maximum seconds allowed between consecutive digits. Defaults to 2s. Set to 0 to use the engine\'s built-in default. Applies to the legacy audio-prompt path and the configurable-retry model; the legacy Text-to-Speech path uses a single overall timeout only.',
       },
       {
         key: 'prompt_source_type', label: 'Prompt Source', fieldType: 'select',
         options: [
           { value: 'tts',   label: 'Text to Speech' },
           { value: 'audio', label: 'Audio File' },
+          { value: 'none',  label: 'None (silent)' },
         ],
-        hint: 'Audio File: plays the selected media library file. Text to Speech: speaks the configured text. The selected source is used exclusively — no silent fallback.',
+        hint: 'Audio File: plays the selected media library file. Text to Speech: speaks the configured text. None: collect input without an initial prompt. The selected source is used exclusively — no silent fallback.',
       },
       {
         key: 'prompt_audio_url', label: 'Prompt Audio File', fieldType: 'audio_url',
@@ -182,55 +216,338 @@ end`,
         hint: 'Spoken before digit collection starts.',
         showWhen: { field: 'prompt_source_type', value: 'tts' },
       },
+      // ── Retry handling mode (explicit) ───────────────────────────────────
+      {
+        key: 'retry_mode', label: 'Retry handling', fieldType: 'select',
+        options: [
+          { value: 'internal', label: 'Internal — node owns the retry loop' },
+          { value: 'external', label: 'External — one attempt; route timeout/invalid in the graph' },
+        ],
+        hint: 'Internal: the node retries inside itself (per the settings below) and exits to Max attempts exceeded when exhausted. External: exactly one collection attempt; wire the Timeout and Invalid graph outputs yourself. Leave blank on legacy nodes to preserve their existing behavior.',
+      },
+      // ── Configurable retry model (Internal mode) ─────────────────────────
+      // Setting "Max attempts" activates the new failure-reason-aware retry
+      // path. Leaving it blank preserves the exact legacy Gather behavior.
+      {
+        key: 'max_attempts', label: 'Max attempts (Internal retry)', fieldType: 'number', min: 1, max: 10,
+        hint: 'Leave BLANK for legacy behavior (native 3-try retry). Set a value (e.g. 3) to enable the configurable retry model below, where each failure reason has its own retry toggle and its own prompt.',
+      },
+      {
+        key: 'reprompt_pause_ms', label: 'Re-prompt pause (ms)', fieldType: 'number', min: 0, max: 5000,
+        hint: 'Natural pause after a retry (invalid / no-input) prompt and before the menu replays, so re-prompts do not sound rushed. Default 700 ms; set 0 for no pause. Interruptible by a keypress. Configurable retry model only — legacy gather is unaffected.',
+      },
+      {
+        key: 'allow_barge_in', label: 'Allow barge-in', fieldType: 'select',
+        options: [{ value: 'yes', label: 'Yes (stop prompt on keypress)' }, { value: 'no', label: 'No (play prompt fully)' }],
+        hint: 'When Yes (default), the first DTMF stops the prompt and is collected immediately (TTS and audio); remaining digits use the inter-digit timeout. When No, the prompt always plays in full before input. Configurable retry model only.',
+      },
+      {
+        key: 'retry_on_no_input', label: 'Retry on no-input', fieldType: 'select',
+        options: [ { value: 'yes', label: 'Yes (default)' }, { value: 'no', label: 'No — route to no_input branch' } ],
+        hint: 'Only used when Max attempts is set. Whether an empty (no digits) attempt is retried. Set No to expose a no_input branch.',
+      },
+      {
+        key: 'retry_on_invalid_length', label: 'Retry on invalid length', fieldType: 'select',
+        options: [ { value: 'yes', label: 'Yes (default)' }, { value: 'no', label: 'No — route to invalid_length branch' } ],
+        hint: 'Only used when Max attempts is set. Whether an entry shorter than Minimum Digits is retried. Set No to expose an invalid_length branch.',
+      },
+      {
+        key: 'retry_on_invalid_option', label: 'Retry on invalid option', fieldType: 'select',
+        options: [ { value: 'no', label: 'No (default) — route to invalid_option branch' }, { value: 'yes', label: 'Yes — re-prompt' } ],
+        hint: 'Only used when Max attempts is set. A complete entry that matches no branch and no _default. Default is No — exposes an invalid_option branch (route immediately); set Yes to re-prompt instead.',
+      },
+
+      // ── Per-reason retry prompts (each TTS / Audio / None, language-neutral) ─
+      {
+        key: 'no_input_source_type', label: 'No-input prompt source', fieldType: 'select',
+        options: [ { value: 'none', label: 'None' }, { value: 'tts', label: 'Text to Speech' }, { value: 'audio', label: 'Audio File' } ],
+        hint: 'Prompt replayed before a no-input retry. None replays nothing.',
+      },
+      { key: 'no_input_text', label: 'No-input prompt text', fieldType: 'text', showWhen: { field: 'no_input_source_type', value: 'tts' } },
+      { key: 'no_input_audio_url', label: 'No-input prompt audio', fieldType: 'audio_url', showWhen: { field: 'no_input_source_type', value: 'audio' } },
+      {
+        key: 'no_input_replay_menu', label: 'Replay menu on no-input retry', fieldType: 'select',
+        options: [ { value: 'yes', label: 'Yes (default) — replay the menu prompt' }, { value: 'no', label: 'No — exception prompt only' } ],
+        hint: 'After the no-input prompt, replay the original Menu prompt before collecting again. Reuses the same menu prompt above (no separate slot).',
+      },
+      {
+        key: 'invalid_length_source_type', label: 'Invalid-length prompt source', fieldType: 'select',
+        options: [ { value: 'none', label: 'None' }, { value: 'tts', label: 'Text to Speech' }, { value: 'audio', label: 'Audio File' } ],
+        hint: 'Prompt replayed before an invalid-length retry.',
+      },
+      { key: 'invalid_length_text', label: 'Invalid-length prompt text', fieldType: 'text', showWhen: { field: 'invalid_length_source_type', value: 'tts' } },
+      { key: 'invalid_length_audio_url', label: 'Invalid-length prompt audio', fieldType: 'audio_url', showWhen: { field: 'invalid_length_source_type', value: 'audio' } },
+      {
+        key: 'invalid_length_replay_menu', label: 'Replay menu on invalid-length retry', fieldType: 'select',
+        options: [ { value: 'yes', label: 'Yes (default) — replay the menu prompt' }, { value: 'no', label: 'No — exception prompt only' } ],
+        hint: 'After the invalid-length prompt, replay the original Menu prompt before collecting again. Reuses the same menu prompt above (no separate slot).',
+      },
+      {
+        key: 'invalid_option_source_type', label: 'Invalid-option prompt source', fieldType: 'select',
+        options: [ { value: 'none', label: 'None' }, { value: 'tts', label: 'Text to Speech' }, { value: 'audio', label: 'Audio File' } ],
+        hint: 'Prompt replayed before an invalid-option retry (only when Retry on invalid option = Yes).',
+      },
+      { key: 'invalid_option_text', label: 'Invalid-option prompt text', fieldType: 'text', showWhen: { field: 'invalid_option_source_type', value: 'tts' } },
+      { key: 'invalid_option_audio_url', label: 'Invalid-option prompt audio', fieldType: 'audio_url', showWhen: { field: 'invalid_option_source_type', value: 'audio' } },
+      {
+        key: 'invalid_option_replay_menu', label: 'Replay menu on invalid-option retry', fieldType: 'select',
+        options: [ { value: 'yes', label: 'Yes (default) — replay the menu prompt' }, { value: 'no', label: 'No — exception prompt only' } ],
+        hint: 'After the invalid-option prompt, replay the original Menu prompt before collecting again (only when Retry on invalid option = Yes). Reuses the same menu prompt above (no separate slot).',
+      },
+      {
+        key: 'max_attempts_exceeded_source_type', label: 'Attempts-exhausted prompt source', fieldType: 'select',
+        options: [ { value: 'none', label: 'None' }, { value: 'tts', label: 'Text to Speech' }, { value: 'audio', label: 'Audio File' } ],
+        hint: 'Optional prompt played once when all attempts are exhausted, before routing to the max_attempts_exceeded branch.',
+      },
+      { key: 'max_attempts_exceeded_text', label: 'Attempts-exhausted prompt text', fieldType: 'text', showWhen: { field: 'max_attempts_exceeded_source_type', value: 'tts' } },
+      { key: 'max_attempts_exceeded_audio_url', label: 'Attempts-exhausted prompt audio', fieldType: 'audio_url', showWhen: { field: 'max_attempts_exceeded_source_type', value: 'audio' } },
+
       {
         key: 'branches', label: 'Branches (digit / key → target node)', fieldType: 'branches_map',
-        hint: 'Map digit sequences to target nodes. Use _default to catch any input not listed. Use timeout for no-input timeout. Use invalid for inputs that fall through all branches.',
+        hint: 'Map digit sequences to target nodes. Use _default to catch any input not listed. Legacy keys: timeout (no input), invalid (fell through). Configurable-retry reserved keys: no_input, invalid_length, invalid_option, max_attempts_exceeded.',
         required: true,
       },
     ],
     luaHandler: `
 local function exec_gather(s, node)
-  local br      = node.branches or {}
-  local min_d   = node.min_digits          or 1
-  local max_d   = node.max_digits          or 1
-  local timeout = (node.timeout_seconds    or 10) * 1000
+  local br = node.branches or {}
+
+  -- ─────────────────────────────────────────────────────────────────────
+  -- LEGACY PATH — executed verbatim when the designer has NOT opted into the
+  -- configurable retry model (node.max_attempts is absent). Behavior, prompts,
+  -- native 3-try retry, and routing are IDENTICAL to the pre-existing node.
+  -- Do not reinterpret legacy flows.
+  -- ─────────────────────────────────────────────────────────────────────
+  -- Legacy applies ONLY to nodes with neither max_attempts nor an explicit
+  -- retry_mode. New retry_mode nodes (internal/external) skip legacy entirely.
+  if node.max_attempts == nil and node.retry_mode == nil then
+    local min_d   = node.min_digits          or 1
+    local max_d   = node.max_digits          or 1
+    local timeout = (node.timeout_seconds    or 10) * 1000
+    local idt     = (node.inter_digit_timeout or 2) * 1000
+    local terms   = node.terminators or ""
+    local digits  = ""
+    local src     = node.prompt_source_type or "tts"
+
+    if src == "audio" then
+      local pf = resolve_audio(node.prompt_audio_url)
+      if pf then
+        digits = s:playAndGetDigits(min_d, max_d, 3, timeout, terms, pf, "", "[0-9#*]+", "", idt) or ""
+      else
+        freeswitch.consoleLog("ERR", "[ivr_executor] gather: prompt_source_type=audio but audio_url is missing/unresolvable (audio_url=" .. tostring(node.prompt_audio_url) .. ")\\n")
+        -- Source configuration error — no cross-type fallback. Collect digits without prompt.
+        digits = s:getDigits(max_d, terms, timeout) or ""
+      end
+    else
+      -- TTS path: manual retry loop enforces min_d (getDigits has no min parameter).
+      local tries = 3
+      while tries > 0 and s:ready() do
+        local pt = interp(s, node.prompt_text)
+        if pt ~= "" then speak(s, pt) end
+        local d = s:getDigits(max_d, terms, timeout) or ""
+        if d == "" then break end
+        if #d >= min_d then digits = d; break end
+        tries = tries - 1
+        if tries > 0 then speak(s, "Please enter at least " .. tostring(min_d) .. " digit" .. (min_d > 1 and "s" or "") .. ".") end
+      end
+    end
+
+    set_var(s, node.variable_name or "gather_result", digits)
+
+    -- Explicit timeout route: empty string means no input was received.
+    -- Falls through to _default when no timeout branch is wired.
+    if digits == "" then
+      return br["timeout"] or br["_default"]
+    end
+    -- Input received: match exact branch, then _default (catch-all), then invalid.
+    return br[digits] or br["_default"] or br["invalid"]
+  end
+
+  -- ─────────────────────────────────────────────────────────────────────
+  -- NEW CONFIGURABLE PATH — designer set node.max_attempts. Failure reasons
+  -- are distinguished (no_input / invalid_length / invalid_option / VALID);
+  -- each reason has its own optional retry toggle and its own configured
+  -- prompt source (tts / audio / none). ZERO user-facing text is hardcoded:
+  -- every played prompt comes from node configuration via play_prompt().
+  -- ─────────────────────────────────────────────────────────────────────
+  local min_d   = node.min_digits       or 1
+  local max_d   = node.max_digits       or 1
+  local timeout = (node.timeout_seconds or 5) * 1000
+  -- Inter-digit timeout: getDigits accepts an optional 4th arg (ms allowed
+  -- between consecutive digits). Same field/default as the legacy audio path.
   local idt     = (node.inter_digit_timeout or 2) * 1000
   local terms   = node.terminators or ""
-  local digits  = ""
-  local src     = node.prompt_source_type or "tts"
+  local var     = node.variable_name or "gather_result"
 
-  if src == "audio" then
-    local pf = resolve_audio(node.prompt_audio_url)
-    if pf then
-      digits = s:playAndGetDigits(min_d, max_d, 3, timeout, terms, pf, "", "[0-9#*]+", "", idt) or ""
+  -- Barge-in: stop the prompt on the first DTMF and collect it. Default ON;
+  -- accepts boolean true / string "yes". When OFF, the prompt plays fully first.
+  local allow_barge = node.allow_barge_in
+  if allow_barge == nil then allow_barge = true else allow_barge = (allow_barge == true or allow_barge == "yes") end
+
+  -- collect(psrc,purl,ptext) → raw digits string. With barge on, the prompt is
+  -- played by playAndGetDigits (first DTMF stops it, remaining digits collected
+  -- with the inter-digit timeout, terminators respected) for BOTH audio and TTS
+  -- (TTS rendered to a wav first). min is fixed at 1 and the regex is permissive
+  -- so the RAW digits are returned — the caller's own #d<min_d check still
+  -- classifies no_input / invalid_length / invalid_option exactly as before.
+  -- Falls back to getDigits (no barge) when there is no playable prompt
+  -- (source=none / TTS render unavailable) or when barge is off.
+  local function collect(psrc, purl, ptext)
+    psrc = psrc or "none"
+    if allow_barge then
+      local file
+      if psrc == "audio" then
+        file = resolve_audio(purl)
+      elseif psrc == "tts" then
+        local t = interp(s, ptext)
+        if t and t ~= "" then file = speak_to_file(s, t) end
+      end
+      if file then
+        local d = s:playAndGetDigits(1, max_d, 1, timeout, terms, file, "", "[0-9*#]+", "", idt) or ""
+        if psrc == "tts" then os.remove(file) end
+        return d
+      end
+      return s:getDigits(max_d, terms, timeout, idt) or ""
+    end
+    play_prompt(s, psrc, purl, ptext)
+    return s:getDigits(max_d, terms, timeout, idt) or ""
+  end
+
+  -- ─────────────────────────────────────────────────────────────────────
+  -- EXTERNAL mode — exactly ONE collection attempt; failure handling is the
+  -- graph's responsibility. Valid input → success (digit branch, or _default
+  -- for a completed multi-digit collection = Continue). No input → "timeout"
+  -- branch. Invalid (short, or complete-but-unmapped) → "invalid" branch.
+  -- No retry loop, no max_attempts_exceeded. _default keeps its success meaning.
+  -- ─────────────────────────────────────────────────────────────────────
+  if node.retry_mode == "external" then
+    local d = collect(node.prompt_source_type, node.prompt_audio_url, node.prompt_text)
+    set_var(s, var, d)
+    if d == "" then
+      freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=no_input → timeout\\n")
+      return br["timeout"]
+    elseif #d < min_d then
+      freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=invalid_length → invalid\\n")
+      return br["invalid"]
+    end
+    local target = br[d] or br["_default"]
+    if target then
+      freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=VALID\\n")
+      return target
+    end
+    freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=invalid_option → invalid\\n")
+    return br["invalid"]
+  end
+
+  -- R5: normalize a value read from RAW JSONB to a whole number >= 1. This is
+  -- DEFENSIVE handling for malformed graph JSON only (fractions floored, <1 and
+  -- non-numeric coerced to 1) — it is NOT a product default. Zod/publish
+  -- validation remains authoritative for normal published flows (int 1-10).
+  -- The legacy gate above is on ABSENCE of max_attempts, so this runs only when
+  -- max_attempts was explicitly provided.
+  local max_att = math.floor(tonumber(node.max_attempts) or 1)
+  if max_att < 1 then max_att = 1 end
+
+  -- Retry policy — configuration-driven; nil-safe defaults because raw JSONB
+  -- config is read at call time (Zod defaults are not persisted). Accepts a
+  -- boolean true/false or the string "yes"/"no" from the designer.
+  local retry_ni = node.retry_on_no_input
+  if retry_ni == nil then retry_ni = true else retry_ni = (retry_ni == true or retry_ni == "yes") end
+  local retry_il = node.retry_on_invalid_length
+  if retry_il == nil then retry_il = true else retry_il = (retry_il == true or retry_il == "yes") end
+  local retry_io = node.retry_on_invalid_option
+  if retry_io == nil then retry_io = false else retry_io = (retry_io == true or retry_io == "yes") end
+
+  -- Re-prompt pause (ms) — a natural gap so retries do not sound rushed.
+  -- Nodes saved before this field existed default to 700 (?? 700). Played as an
+  -- interruptible silence_stream so a keypress during the pause still barges.
+  local pause_ms = tonumber(node.reprompt_pause_ms)
+  if pause_ms == nil then pause_ms = 700 end
+  if pause_ms < 0 then pause_ms = 0 end
+  local function reprompt_pause()
+    if pause_ms > 0 and s:ready() then
+      s:execute("playback", "silence_stream://" .. math.floor(pause_ms))
+    end
+  end
+
+  local retry_src, retry_url, retry_text, retry_replay
+  local attempt = 0
+
+  while attempt < max_att and s:ready() do
+    attempt = attempt + 1
+
+    -- Attempt 1 plays the initial MENU prompt. Later attempts play the
+    -- reason-specific EXCEPTION prompt (chosen at the end of the previous attempt)
+    -- and then — when that reason's replay_menu is enabled (default ON) — REPLAY
+    -- the same single menu prompt (node.prompt_*) before collecting again. Menu
+    -- prompt and exception prompt are distinct concepts; the menu is defined once
+    -- and reused (no second menu-prompt slot).
+    -- Collection point. The MENU prompt is played by collect() so the first
+    -- DTMF barges in (prompt + collect unified). On retries the EXCEPTION prompt
+    -- is played first (interruptible; a digit pressed during it carries into the
+    -- following collect), then the pause, then the menu replay / collection.
+    local d
+    if attempt == 1 then
+      d = collect(node.prompt_source_type, node.prompt_audio_url, node.prompt_text)
     else
-      freeswitch.consoleLog("ERR", "[ivr_executor] gather: prompt_source_type=audio but audio_url is missing/unresolvable (audio_url=" .. tostring(node.prompt_audio_url) .. ")\\n")
-      -- Source configuration error — no cross-type fallback. Collect digits without prompt.
-      digits = s:getDigits(max_d, terms, timeout) or ""
+      -- Start of a retry iteration: flush stale/early DTMF BEFORE the exception
+      -- prompt so leftover keypresses can't trigger an instant repeat-invalid.
+      -- (Not flushed after — digits pressed during the menu are kept for barge.)
+      s:flushDigits()
+      play_prompt(s, retry_src, retry_url, retry_text)   -- exception prompt
+      reprompt_pause()                                    -- breath before the menu
+      if retry_replay then
+        d = collect(node.prompt_source_type, node.prompt_audio_url, node.prompt_text)
+      else
+        d = collect("none", nil, nil)                     -- no menu replay; collect only
+      end
     end
-  else
-    -- TTS path: manual retry loop enforces min_d (getDigits has no min parameter).
-    local tries = 3
-    while tries > 0 and s:ready() do
-      local pt = interp(s, node.prompt_text)
-      if pt ~= "" then speak(s, pt) end
-      local d = s:getDigits(max_d, terms, timeout) or ""
-      if d == "" then break end
-      if #d >= min_d then digits = d; break end
-      tries = tries - 1
-      if tries > 0 then speak(s, "Please enter at least " .. tostring(min_d) .. " digit" .. (min_d > 1 and "s" or "") .. ".") end
+    set_var(s, var, d)
+
+    local reason
+    if d == "" then
+      reason = "no_input"
+    elseif #d < min_d then
+      reason = "invalid_length"
+    else
+      -- Complete, well-formed entry: VALID if it maps to a branch/_default.
+      local target = br[d] or br["_default"]
+      if target then
+        freeswitch.consoleLog("INFO", "[ivr_executor] gather: var=" .. var .. " attempt=" .. attempt .. "/" .. max_att .. " reason=VALID\\n")
+        return target
+      end
+      reason = "invalid_option"
     end
+
+    freeswitch.consoleLog("INFO", "[ivr_executor] gather: var=" .. var .. " attempt=" .. attempt .. "/" .. max_att .. " reason=" .. reason .. "\\n")
+
+    local do_retry
+    if reason == "no_input" then do_retry = retry_ni
+    elseif reason == "invalid_length" then do_retry = retry_il
+    else do_retry = retry_io end
+
+    if not do_retry then
+      -- Route immediately on this reason (reserved key, then legacy fallbacks).
+      return br[reason] or br["_default"] or br["timeout"] or br["invalid"]
+    end
+
+    -- Prepare the reason-specific EXCEPTION prompt for the NEXT attempt, plus
+    -- whether to replay the menu after it. replay_menu defaults ON (nil → true);
+    -- accepts boolean true / string "yes". Set false / "no" for exception-only.
+    retry_src  = node[reason .. "_source_type"]
+    retry_url  = node[reason .. "_audio_url"]
+    retry_text = node[reason .. "_text"]
+    local rm   = node[reason .. "_replay_menu"]
+    retry_replay = (rm == nil or rm == true or rm == "yes")
   end
 
-  s:setVariable(node.variable_name or "gather_result", digits)
-
-  -- Explicit timeout route: empty string means no input was received.
-  -- Falls through to _default when no timeout branch is wired.
-  if digits == "" then
-    return br["timeout"] or br["_default"]
-  end
-  -- Input received: match exact branch, then _default (catch-all), then invalid.
-  return br[digits] or br["_default"] or br["invalid"]
+  -- Attempts exhausted — brief pause, then optional terminal prompt + branch.
+  reprompt_pause()
+  play_prompt(s, node.max_attempts_exceeded_source_type,
+                 node.max_attempts_exceeded_audio_url,
+                 node.max_attempts_exceeded_text)
+  freeswitch.consoleLog("INFO", "[ivr_executor] gather: attempts exhausted (" .. max_att .. ") var=" .. var .. "\\n")
+  return br["max_attempts_exceeded"] or br["timeout"] or br["_default"]
 end`,
     apiEndpoint: null,
   },
@@ -244,6 +561,8 @@ end`,
     description: 'Branch on variable value',
     ports: 'true_false',
     summaryTemplate: '${variable} ${operator} ${expected_value}',
+    summaryResolve: { operator: 'operator' },
+    portLabels: { true: 'If true', false: 'If false' },
     configSchema: [
       { key: 'variable', label: 'Variable to check', fieldType: 'mono_text', required: true, placeholder: 'gather_result', hint: 'Session variable name (e.g. gather_result)' },
       {
@@ -325,7 +644,7 @@ local function exec_condition(s, node)
     local dest = exp ~= "" and exp or s:getVariable("destination_number") or ""
     local verify = post("/ens/verify-pin", { trigger_number = dest, pin = val })
     if verify and verify.authorized then
-      local lookup = get("/ens/lookup?number=" .. url_encode(dest))
+      local lookup = get("/ens/lookup?number=" .. url_encode(dest) .. "&ivr_number=" .. url_encode(CALL_NUMBER))
       if lookup and lookup.success and lookup.data then
         s:setVariable("ens_configuration_id", tostring(lookup.data.configuration_id))
         s:setVariable("ens_blast_clid",       lookup.data.blast_clid or "")
@@ -380,6 +699,8 @@ end`,
     description: 'Jump to another node',
     ports: 'goto_target',
     summaryTemplate: '→ ${target_node_id}',
+    summaryResolve: { target_node_id: 'node' },
+    portLabels: { goto: 'Goes to' },
     configSchema: [
       { key: 'target_node_id', label: 'Jump to Node', fieldType: 'node_ref', required: true, hint: 'The node this Go To routes to' },
     ],
@@ -399,7 +720,8 @@ local function exec_goto(s, node)  return node.target_node_id end`,
     category: 'Emergency',
     description: 'Trigger ENS blast',
     ports: 'next_optional',
-    summaryTemplate: 'Config ${ens_configuration_id}',
+    summaryTemplate: 'ENS: ${ens_configuration_id}',
+    summaryResolve: { ens_configuration_id: 'ens_config' },
     configSchema: [
       { key: 'ens_configuration_id', label: 'ENS Configuration', fieldType: 'ens_config_ref', hint: 'Leave blank if using ens_config_var' },
       { key: 'ens_config_var', label: 'ENS Config Variable', fieldType: 'mono_text', placeholder: 'ens_configuration_id', hint: 'Session var holding config ID (set by condition ens_pin_valid)' },
@@ -425,10 +747,13 @@ local function exec_ens(s, node)
   local recording_file = s:getVariable(rfvar) or ""
   if recording_file == "" then recording_file = nil end
 
+  -- ivr_number lets the backend refuse a configuration of another tenant: the ID can
+  -- come from a session variable, which the publish-time tenant check never sees.
   local d = post("/ens/campaign/start-by-config", {
     configuration_id = cfg_id,
     recording_file   = recording_file,
     caller_number    = caller_number ~= "" and caller_number or nil,
+    ivr_number       = CALL_NUMBER,
   })
 
   if d and d.success and d.campaign_id then
@@ -454,7 +779,8 @@ end`,
     category: 'Emergency',
     description: 'Start ERS conference',
     ports: 'none',
-    summaryTemplate: 'Config ${ers_configuration_id}',
+    summaryTemplate: 'ERS: ${ers_configuration_id}',
+    summaryResolve: { ers_configuration_id: 'ers_config' },
     configSchema: [
       { key: 'ers_configuration_id', label: 'ERS Configuration', fieldType: 'ers_config_ref', required: true, hint: 'Pick from your ERS configurations — the internal ID is stored automatically' },
       { key: 'group_type', label: 'Responder Tier', fieldType: 'select', options: [{ value: 'primary', label: 'Primary' }, { value: 'secondary', label: 'Secondary' }] },
@@ -710,7 +1036,7 @@ local function exec_record_message(s, node)
 
   -- Store file path in session variable — downstream ENS node reads this
   local var_name = node.variable_name or "recorded_file_path"
-  s:setVariable(var_name, fpath)
+  set_var(s, var_name, fpath)
   freeswitch.consoleLog("INFO",
     "[ivr_executor] record_message: stored " .. var_name .. "=" .. fpath .. "\\n")
 
@@ -743,13 +1069,13 @@ end`,
     ports: 'next',
     summaryTemplate: '${variable} = ${value}',
     configSchema: [
-      { key: 'variable', label: 'Variable name', fieldType: 'mono_text', required: true, placeholder: 'my_variable', hint: 'FreeSWITCH channel variable to set' },
+      { key: 'variable', label: 'Variable name', fieldType: 'mono_text', required: true, placeholder: 'my_variable', hint: 'SIPCommunication channel variable to set' },
       { key: 'value', label: 'Value', fieldType: 'mono_text', required: true, placeholder: '${destination_number}', hint: 'Static text or ${other_var} interpolation' },
       { key: 'next', label: 'Next Node', fieldType: 'node_ref', required: true, hint: 'Node to proceed to after setting variable' },
     ],
     luaHandler: `
 local function exec_set_variable(s, node)
-  s:setVariable(node.variable or "unknown_var", interp(s, node.value) or "")
+  set_var(s, node.variable or "unknown_var", interp(s, node.value) or "")
   return node.next
 end`,
     apiEndpoint: null,
@@ -767,14 +1093,38 @@ end`,
     summaryTemplate: '→ ${destination}',
     configSchema: [
       { key: 'destination', label: 'Destination', fieldType: 'mono_text', required: true, placeholder: '1001', hint: 'Extension number, or ${var} for dynamic destination' },
-      { key: 'dialplan', label: 'Dialplan', fieldType: 'select', options: [{ value: 'XML', label: 'XML (default)' }, { value: 'inline', label: 'inline' }, { value: 'enum', label: 'enum' }] },
+      // 'inline' was offered here; it runs arbitrary applications from the destination
+      // text, so it is refused at publish and at call time (IVR-16).
+      { key: 'dialplan', label: 'Dialplan', fieldType: 'select', options: [{ value: 'XML', label: 'XML (default)' }, { value: 'enum', label: 'enum' }] },
       { key: 'context', label: 'Context', fieldType: 'mono_text', placeholder: 'default' },
     ],
     luaHandler: `
 local function exec_transfer(s, node)
-  local dest = interp(s, node.destination) or ""
-  s:execute("transfer",
-    dest .. " " .. (node.dialplan or "XML") .. " " .. (node.context or "default"))
+  local raw = node.destination or ""
+  local dest = interp(s, raw) or ""
+  local dialplan = node.dialplan or "XML"
+  local context = node.context or "default"
+  -- The transfer argument is "<dest> <dialplan> <context>", split on whitespace. Words the
+  -- flow author wrote (e.g. "1001 XML public") work as before; a substituted VALUE that adds
+  -- a word (e.g. a caller name "1000 inline") would inject a dialplan, so that is refused.
+  local function words(v) local n = 0; for _ in v:gmatch("%S+") do n = n + 1 end; return n end
+  if words(dest) > words((raw:gsub("\${[^}]+}", "x"))) then
+    freeswitch.consoleLog("ERR", "[ivr_executor] transfer: a variable value added a word to the destination — refused\\n")
+    error("transfer destination not allowed")
+  end
+  -- The inline dialplan runs arbitrary applications. Publishing a NEW inline transfer is
+  -- refused; flows already published keep working unless the operator sets the global
+  -- variable ENRS_IVR_BLOCK_INLINE_TRANSFER=true (see scripts/ivr-compat-report.js).
+  -- A destination's own second word is the dialplan the engine uses, so it counts too.
+  local dest_dp = dest:match("^%s*%S+%s+(%S+)")
+  if dialplan:lower() == "inline" or (dest_dp and dest_dp:lower() == "inline") then
+    if (_api:execute("global_getvar", "ENRS_IVR_BLOCK_INLINE_TRANSFER") or "") == "true" then
+      freeswitch.consoleLog("ERR", "[ivr_executor] transfer: inline dialplan blocked by ENRS_IVR_BLOCK_INLINE_TRANSFER\\n")
+      error("transfer dialplan not allowed")
+    end
+    freeswitch.consoleLog("WARN", "[ivr_executor] transfer: inline dialplan used (deprecated; republish with XML)\\n")
+  end
+  s:execute("transfer", no_api_expand(dest) .. " " .. dialplan .. " " .. context)
   return nil
 end`,
     apiEndpoint: null,
@@ -811,16 +1161,382 @@ local function exec_webhook(s, node)
   -- through API_BASE/API_KEY (those are for this app's own internal API
   -- only). Same curl-via-io.popen pattern as every other HTTP call in this
   -- file, just without the internal auth header.
+  -- IVR-14: the URL is escaped for the shell like the body (a quote in it used to end
+  -- the shell word and run commands), and passed with --url so a value starting with
+  -- "-" cannot be read as a curl option. The request itself is unchanged.
   local body = interp(s, node.body_template) or "{}"
   local safe_body = body:gsub("'", "'\\\\''")
+  local safe_url = url:gsub("'", "'\\\\''")
   local cmd = string.format(
-    "curl -s -m %d -X POST -H 'Content-Type: application/json' -d '%s' '%s' 2>/dev/null",
-    HTTP_TIMEOUT, safe_body, url)
+    "curl -s -m %d -X POST -H 'Content-Type: application/json' -d '%s' --url '%s' 2>/dev/null",
+    HTTP_TIMEOUT, safe_body, safe_url)
   local h = io.popen(cmd)
   if h then h:close() end
   return node.next
 end`,
     apiEndpoint: null,
+  },
+
+  {
+    type: 'rest_api',
+    label: 'REST API',
+    icon: '🔌',
+    bg: '#12303b', border: '#2a6c7c', color: '#7fdbe8',
+    category: 'Integrations',
+    description: 'Call an external REST API (synchronous) and branch on the result',
+    ports: 'branches',
+    // Fixed outcome branch keys (machine-readable, consumed by the canvas port
+    // renderer + the branches editor). Unlike gather's free-form digit keys,
+    // these are the exact keys exec_rest_api routes on, so the UI must offer
+    // them by name rather than generating numeric keys.
+    branchKeys: ['success', 'http_error', 'timeout', 'invalid_response'],
+    // Worked end-to-end example shown at the top of the panel (Parts 2/3 UX).
+    panelIntro:
+      'Example: GET https://api.example.com/users/${caller_id_number}\n'
+      + '→ map response "name" to acct_name\n'
+      + '→ wire the "success" branch to a Say node: "Welcome ${acct_name}".\n'
+      + 'The secret never goes here — set Credential Name + backend env vars.',
+    summaryTemplate: '${method} ${url}',
+    portLabels: { success: 'Success', http_error: 'HTTP error', timeout: 'Timeout', invalid_response: 'Bad response' },
+    configSchema: [
+      {
+        key: 'method', label: 'HTTP Method', fieldType: 'select',
+        options: ['GET','POST','PUT','PATCH','DELETE'].map(m => ({ value: m, label: m })),
+        hint: 'Request method.',
+        example: 'GET for lookups (balance, ticket status); POST/PUT/PATCH when you send a body (create ticket, reset PIN).',
+      },
+      { key: 'url', label: 'URL', fieldType: 'mono_text', required: true, placeholder: 'https://api.example.com/accounts/${caller_id_number}',
+        hint: 'Supports ${variables}.',
+        example: 'https://api.example.com/accounts/${caller_id_number}\n→ at call time becomes .../accounts/447700900123' },
+      {
+        key: 'auth_type', label: 'Authentication', fieldType: 'select',
+        options: [
+          { value: 'none', label: 'None' },
+          { value: 'api_key_header', label: 'API key (header)' },
+          { value: 'api_key_query', label: 'API key (query param)' },
+          { value: 'basic', label: 'Basic (user/pass)' },
+          { value: 'bearer_static', label: 'Bearer (static token)' },
+          { value: 'oauth2_client_credentials', label: 'OAuth2 client credentials' },
+        ],
+        hint: 'The secret itself lives in a backend env var — never here. See Credential Name.',
+        example: 'api_key_header → sends a header like X-API-Key: <secret>\napi_key_query → adds ?apikey=<secret>\nbasic → Authorization: Basic <user:pass>\nbearer_static → Authorization: Bearer <token>\noauth2_client_credentials → backend fetches + caches a token, then Bearer <token>',
+      },
+      { key: 'credential_name', label: 'Credential Name', fieldType: 'mono_text', placeholder: 'acme',
+        hint: 'References backend env vars IVR_CRED_<NAME>_* (e.g. IVR_CRED_ACME_KEY). Required unless Authentication is None. The raw secret is NEVER stored in the flow.',
+        example: 'acme → the backend reads, by auth type:\n  api_key_*    IVR_CRED_ACME_KEY\n  basic        IVR_CRED_ACME_USER / IVR_CRED_ACME_PASS\n  bearer_static IVR_CRED_ACME_TOKEN\n  oauth2       IVR_CRED_ACME_CLIENT_ID / _CLIENT_SECRET / _TOKEN_URL (/_SCOPE)\nNever put the actual secret here.' },
+      { key: 'auth_param_name', label: 'Auth header / query name', fieldType: 'mono_text', placeholder: 'X-API-Key',
+        hint: 'For API-key auth: the header name (api_key_header) or query-param name (api_key_query).',
+        example: 'api_key_header → "X-API-Key" (sent as a request header)\napi_key_query → "apikey" (added as ?apikey=<secret>)' },
+      { key: 'headers_template', label: 'Headers (JSON, supports ${var})', fieldType: 'textarea', placeholder: '{"X-Trace-Id": "${uuid}"}',
+        hint: 'Optional JSON object of extra request headers. Values support ${variables}.',
+        example: '{\n  "X-Trace-Id": "${uuid}",\n  "Accept": "application/json"\n}' },
+      { key: 'body_template', label: 'Request body (JSON, supports ${var})', fieldType: 'textarea', placeholder: '{"account": "${caller_id_number}"}',
+        hint: 'Optional. Sent for POST/PUT/PATCH. Supports ${variables}.',
+        example: '{\n  "account": "${caller_id_number}",\n  "channel": "ivr"\n}' },
+      { key: 'timeout_seconds', label: 'Timeout (seconds)', fieldType: 'number', min: 1, max: 15,
+        hint: 'Hard cap so a slow external system never blocks the call. Max 15s → routes the "timeout" branch.',
+        example: '5 is a good default. If the API takes longer than this, the node routes the "timeout" branch instead of hanging the call.' },
+      { key: 'response_mappings', label: 'Response mappings (JSON)', fieldType: 'textarea', placeholder: '[{"json_path":"data.balance","variable_name":"acct_balance"}]',
+        hint: 'JSON array mapping a dot-path in the JSON response to a flow variable, usable downstream via ${variable_name} and in Condition nodes.',
+        example: 'Response: {"data":{"balance":42,"name":"Sam"}}\nMappings:\n[\n  {"json_path":"data.balance","variable_name":"acct_balance"},\n  {"json_path":"data.name","variable_name":"acct_name"}\n]\n→ later use ${acct_balance}, ${acct_name}' },
+      {
+        key: 'branches', label: 'Branches (outcome → target node)', fieldType: 'branches_map', required: true,
+        hint: 'Reserved outcome keys: success (2xx + parseable), http_error (non-2xx / config error), timeout, invalid_response (2xx but unparseable). Use _default to catch any outcome not listed.',
+        example: 'success → Say "Welcome ${acct_name}"\nhttp_error → Say "Sorry, we could not reach your account"\ntimeout → same as http_error, or a retry\ninvalid_response → fallback\n_default → catch-all if you don\'t wire them individually',
+      },
+    ],
+    luaHandler: `
+local function exec_rest_api(s, node)
+  local br = node.branches or {}
+  local url = interp(s, node.url) or ""
+  if url == "" then
+    freeswitch.consoleLog("ERR", "[ivr_executor] rest_api: empty url\\n")
+    return br["http_error"] or br["_default"]
+  end
+  -- Interpolate URL/headers/body from channel vars (reuses interp()). The backend
+  -- proxy holds the credential and applies auth — Lua never sees a secret.
+  local tmo = tonumber(node.timeout_seconds) or 10
+  if tmo < 1 then tmo = 1 end
+  if tmo > 15 then tmo = 15 end
+  local resp = internal_post_t("/ivr/rest-call", {
+    credential_name   = node.credential_name,
+    auth_type         = node.auth_type,
+    auth_param_name   = node.auth_param_name,
+    method            = node.method or "GET",
+    url               = url,
+    headers           = interp(s, node.headers_template or ""),
+    body              = interp(s, node.body_template or ""),
+    timeout_seconds   = tmo,
+    response_mappings = node.response_mappings,
+    ivr_number        = CALL_NUMBER,
+  }, tmo + 5)
+  if resp == nil then
+    -- Proxy unreachable or internal curl timed out. Not the external system's
+    -- fault per se, but there is no usable response — route http_error.
+    freeswitch.consoleLog("ERR", "[ivr_executor] rest_api: no response from proxy\\n")
+    return br["http_error"] or br["_default"]
+  end
+  -- Apply server-computed mappings (names → values). NEVER log the values (O-7).
+  if type(resp.vars) == "table" then
+    for k, v in pairs(resp.vars) do set_var(s, k, tostring(v)) end
+  end
+  local outcome = resp.outcome or "http_error"
+  freeswitch.consoleLog("INFO", "[ivr_executor] rest_api: status=" .. tostring(resp.status) .. " outcome=" .. outcome .. "\\n")
+  return br[outcome] or br["_default"]
+end`,
+    apiEndpoint: null,
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Queue Eligibility — decision node (Phase 2).
+  // Checks whether a FreeSWITCH mod_callcenter queue can realistically answer
+  // BEFORE the IVR transfers into it, so callers are not blindly dumped into a
+  // queue with no routable agent. DECISION ONLY — it never transfers; wire the
+  // ELIGIBLE branch to the existing Transfer node. Backend reuses the shared ESL
+  // connection and only the 3 validated read-only callcenter lists. The result
+  // is a POINT-IN-TIME SNAPSHOT (no agent is reserved) and FAILS CLOSED
+  // (CHECK_ERROR) on any ESL/parse error — it never reports ELIGIBLE on failure.
+  // ═══════════════════════════════════════════════════════════════════════════
+  {
+    type: 'queue_eligibility',
+    label: 'Queue Eligibility',
+    icon: '✅',
+    bg: '#14241e', border: '#2a6a4a', color: '#a7f3d0',
+    category: 'Flow',
+    description: 'Check if a queue can answer before transferring',
+    footnote: 'Decision node only — it does NOT transfer. Wire ELIGIBLE to a Transfer node. Eligibility is a point-in-time snapshot (no agent is reserved) and fails closed to CHECK_ERROR on any check failure.',
+    ports: 'branches',
+    // Fixed, complete outcome set — exec routes on exactly these keys.
+    branchKeys: ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR'],
+    summaryTemplate: 'Queue ${queue}',
+    // Display-only labels (business-facing). Branch KEYS above are the stable,
+    // persisted outcome IDs and must never change — only these labels do.
+    portLabels: {
+      ELIGIBLE: 'Agent available', NO_MEMBERS: 'No agents assigned', NO_AGENTS_LOGGED_IN: 'All agents logged out',
+      ALL_AGENTS_PAUSED: 'All agents on break', NO_AVAILABLE_AGENTS: 'Agents busy / unavailable',
+      QUEUE_NOT_FOUND: 'Queue not configured', CHECK_ERROR: 'Check failed (route safely)',
+    },
+    configSchema: [
+      { key: 'queue', label: 'Queue name', fieldType: 'mono_text', required: true, placeholder: 'SAPAPPS@YASREF',
+        hint: 'Exact SIPCommunication queue name (e.g. SAPAPPS@YASREF). Supports ${var}.' },
+      { key: 'timeout_seconds', label: 'Timeout (seconds)', fieldType: 'number', min: 1, max: 15,
+        hint: 'Max wait for the eligibility check. On timeout the node routes CHECK_ERROR (fail closed). Default 5.' },
+      { key: 'branches', label: 'Branches (outcome → target node)', fieldType: 'branches_map', required: true,
+        hint: 'Route each outcome to a node. "Agent available" (ELIGIBLE) should normally go to a Transfer node that enters the queue. The other outcomes — No agents assigned, All agents logged out, All agents on break, Agents busy / unavailable, Queue not configured, Check failed — can go to an announcement, overflow, voicemail, or another queue. Any outcome you leave unwired falls through to _default, so wire _default to a safe fallback (e.g. an announcement or voicemail) rather than leaving it empty. NOTE: eligibility is a point-in-time snapshot — it does not reserve an agent or guarantee the transfer is answered; a failed check routes CHECK_ERROR and never Agent available.' },
+    ],
+    luaHandler: `
+-- Queue Eligibility — point-in-time snapshot (NOT a guarantee; no agent is
+-- reserved). Calls the backend, which runs the 3 read-only callcenter lists and
+-- joins tier membership with agent status/state. FAILS CLOSED: on any backend/
+-- parse/ESL error (nil response, missing reason) the node routes CHECK_ERROR and
+-- never ELIGIBLE. This node never transfers — wire ELIGIBLE to a Transfer node.
+local function exec_queue_eligibility(s, node)
+  local br = node.branches or {}
+  local queue = interp(s, node.queue) or ""
+  if queue == "" then
+    freeswitch.consoleLog("ERR", "[ivr_executor] queue_eligibility: empty queue — fail closed\\n")
+    return br["CHECK_ERROR"] or br["_default"]
+  end
+  local tmo = tonumber(node.timeout_seconds) or 5
+  if tmo < 1 then tmo = 1 end
+  if tmo > 15 then tmo = 15 end
+  local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, tmo + 2)
+  if resp == nil or resp.reason == nil then
+    freeswitch.consoleLog("ERR", "[ivr_executor] queue_eligibility: no/invalid response — fail closed\\n")
+    return br["CHECK_ERROR"] or br["_default"]
+  end
+  -- Expose snapshot counters for downstream Condition nodes (never secrets).
+  s:setVariable("queue_elig_reason",    tostring(resp.reason))
+  s:setVariable("queue_elig_available", tostring(resp.available or 0))
+  s:setVariable("queue_elig_members",   tostring(resp.members or 0))
+  freeswitch.consoleLog("INFO",
+    "[ivr_executor] queue_eligibility queue=" .. queue .. " reason=" .. tostring(resp.reason)
+    .. " available=" .. tostring(resp.available or 0) .. "\\n")
+  return br[resp.reason] or br["_default"]
+end`,
+    apiEndpoint: { method: 'POST', path: '/api/v1/internal/ivr/queue-eligibility' },
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Queue Wait — bounded pre-transfer eligibility wait (Phase 1).
+  // Encapsulates the "hold + recheck until eligible or deadline" loop so a flow
+  // never has to poll queue_eligibility back into itself (which has no deadline
+  // and announces every cycle). Reuses the SAME read-only eligibility endpoint;
+  // adds NO new backend logic. Contact-centre only — no ERS/conference reuse.
+  // Deadline is absolute (computed once, never reset) and covers PRE-TRANSFER
+  // waiting only; after an ELIGIBLE→Transfer, native mod_callcenter owns the
+  // queue experience. queue_overflow_dial (the OVERFLOW dialer) is out of scope.
+  // ═══════════════════════════════════════════════════════════════════════════
+  {
+    type: 'queue_wait',
+    label: 'Queue Wait',
+    icon: '⏳',
+    bg: '#14241e', border: '#2a6a4a', color: '#a7f3d0',
+    category: 'Flow',
+    description: 'Hold the caller, rechecking queue eligibility until an agent frees up or a deadline expires',
+    footnote: 'Bounded pre-transfer wait: plays hold audio and polls queue eligibility on an interval, with an optional periodic announcement. ELIGIBLE routes the instant an agent can take the call — wire it to a Transfer. OVERFLOW fires once when the absolute deadline (max wait) expires. CHECK_ERROR is a genuine eligibility-check failure (fail closed). The deadline is measured once at entry and never reset; it governs pre-transfer waiting only — after Transfer, native mod_callcenter timers apply.',
+    ports: 'branches',
+    branchKeys: ['ELIGIBLE', 'OVERFLOW', 'CHECK_ERROR'],
+    summaryTemplate: 'Wait ≤${max_wait_seconds}s · ${queue}',
+    portLabels: { ELIGIBLE: 'Agent available', OVERFLOW: 'Wait timed out', CHECK_ERROR: 'Check failed' },
+    configSchema: [
+      // ── Queue ──
+      { key: 'queue', label: 'Queue name', fieldType: 'mono_text', required: true, placeholder: 'Sales@ACME', section: 'Queue',
+        hint: 'Exact SIPCommunication queue to recheck. Supports ${var}. Configured here — never inherited from another node.' },
+      // ── Wait timing (kept visible — not in a collapsed Timeouts section) ──
+      { key: 'max_wait_seconds', label: 'Max wait (seconds)', fieldType: 'number', min: 5, max: 3600, required: true, section: 'Wait timing',
+        hint: 'Absolute pre-transfer wait, measured once at entry and NEVER reset by rechecks/announcements. On expiry the node routes OVERFLOW exactly once. Actual worst-case wait ≤ max_wait + check timeout + 2s (one in-flight check).' },
+      { key: 'recheck_interval_seconds', label: 'Recheck interval (seconds)', fieldType: 'number', min: 1, max: 60, section: 'Wait timing',
+        hint: 'How often eligibility is rechecked (also the hold-audio chunk length between checks). Default 5.' },
+      { key: 'check_timeout_seconds', label: 'Eligibility check timeout (seconds)', fieldType: 'number', min: 1, max: 15, section: 'Wait timing',
+        hint: 'Max wait for each eligibility check. On failure the node routes CHECK_ERROR (never treated as "no agents"). Default 5.' },
+      // ── Business policy — what to do for each eligibility outcome ──
+      { key: 'policy_no_available_agents', label: 'When agents are busy / unavailable', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'wait', label: 'Keep waiting (until eligible or deadline)' }, { value: 'overflow', label: 'Go to overflow now' }],
+        hint: 'Agents are logged in but on calls / not currently available. Default: Keep waiting.' },
+      { key: 'policy_all_agents_paused', label: 'When all agents are on break', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'wait', label: 'Keep waiting (until eligible or deadline)' }, { value: 'overflow', label: 'Go to overflow now' }],
+        hint: 'Every logged-in agent is paused/on break. Default: Keep waiting.' },
+      { key: 'policy_no_agents_logged_in', label: 'When no agents are logged in', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'wait', label: 'Keep waiting (until eligible or deadline)' }, { value: 'overflow', label: 'Go to overflow now' }],
+        hint: 'No agents are currently logged in. Default: Keep waiting.' },
+      { key: 'policy_no_members', label: 'When the queue has no members (misconfigured)', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'error', label: 'Treat as a configuration error (CHECK_ERROR)' }, { value: 'overflow', label: 'Go to overflow now' }],
+        hint: 'A queue with no assigned agents can never become eligible. Default: configuration error. (Waiting is not offered — it would hold the caller pointlessly.)' },
+      { key: 'policy_queue_not_found', label: 'When the queue does not exist (misconfigured)', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'error', label: 'Treat as a configuration error (CHECK_ERROR)' }, { value: 'overflow', label: 'Go to overflow now' }],
+        hint: 'The configured queue name is not found. Default: configuration error. (Waiting is not offered.)' },
+      // ── Hold & announcements ──
+      { key: 'hold_source_type', label: 'Hold audio source', fieldType: 'select', section: 'Hold & announcements',
+        options: [{ value: 'none', label: 'None (silence)' }, { value: 'audio', label: 'Audio File' }, { value: 'tts', label: 'Text to Speech' }],
+        hint: 'Played between rechecks (finite per chunk — never an infinitely-looping stream). Default None.' },
+      { key: 'hold_audio_url', label: 'Hold audio file', fieldType: 'audio_url', placeholder: '/media/hold.wav', section: 'Hold & announcements', showWhen: { field: 'hold_source_type', value: 'audio' } },
+      { key: 'hold_prompt_text', label: 'Hold text', fieldType: 'textarea', placeholder: 'Please hold while we connect you.', section: 'Hold & announcements', showWhen: { field: 'hold_source_type', value: 'tts' } },
+      { key: 'announcement_source_type', label: 'Periodic announcement source', fieldType: 'select', section: 'Hold & announcements',
+        options: [{ value: 'none', label: 'None' }, { value: 'audio', label: 'Audio File' }, { value: 'tts', label: 'Text to Speech' }],
+        hint: 'Optional announcement (e.g. a support-email message) played every N seconds while waiting. Default None — and never at the very start unless the cadence has elapsed.' },
+      { key: 'announcement_audio_url', label: 'Announcement audio file', fieldType: 'audio_url', placeholder: '/media/support-email.wav', section: 'Hold & announcements', showWhen: { field: 'announcement_source_type', value: 'audio' } },
+      { key: 'announcement_text', label: 'Announcement text', fieldType: 'textarea', placeholder: 'If you prefer, email support@example.com.', section: 'Hold & announcements', showWhen: { field: 'announcement_source_type', value: 'tts' } },
+      { key: 'announcement_every_seconds', label: 'Announcement cadence (seconds)', fieldType: 'number', min: 0, max: 3600, section: 'Hold & announcements',
+        hint: 'How often the announcement repeats while waiting. 0 = never. The first announcement plays after this many seconds, not immediately.' },
+      // ── Outputs ──
+      { key: 'branches', label: 'Branches (outcome → target node)', fieldType: 'branches_map', required: true, section: 'Outputs',
+        hint: 'Reserved outcomes: ELIGIBLE, OVERFLOW, CHECK_ERROR. Wire ELIGIBLE to a Transfer node; OVERFLOW to your timed-out route (overflow/voicemail/announcement); CHECK_ERROR to a safe fallback. Use _default to catch any not wired.' },
+    ],
+    luaHandler: `
+-- Queue Wait — bounded pre-transfer eligibility wait. Polls the SAME read-only
+-- eligibility endpoint as queue_eligibility; adds hold audio + optional periodic
+-- announcement + an ABSOLUTE deadline. Fails closed (CHECK_ERROR) on any check
+-- failure and never treats a failed check as "no agents". NEVER transfers.
+local function exec_queue_wait(s, node)
+  local br = node.branches or {}
+  local queue = interp(s, node.queue) or ""
+  if queue == "" then
+    freeswitch.consoleLog("ERR", "[ivr_executor] queue_wait: empty queue — fail closed\\n")
+    return br["CHECK_ERROR"] or br["_default"]
+  end
+  local max_wait = tonumber(node.max_wait_seconds) or 0
+  if max_wait < 1 then max_wait = 1 end
+  local interval = tonumber(node.recheck_interval_seconds) or 5
+  if interval < 1 then interval = 1 end
+  local chk_tmo = tonumber(node.check_timeout_seconds) or 5
+  if chk_tmo < 1 then chk_tmo = 1 end
+  if chk_tmo > 15 then chk_tmo = 15 end
+  local ann_every = tonumber(node.announcement_every_seconds) or 0
+
+  -- Deadline computed ONCE. os.time() (wall-clock seconds) is the elapsed-time
+  -- source already used by the executor; 1s granularity is adequate here.
+  local start    = os.time()
+  local deadline = start + max_wait
+  local last_ann = 0   -- seconds-since-start of the last announcement (0 => none yet; first only after ann_every)
+
+  while s:ready() and os.time() < deadline do
+    -- 1) One eligibility snapshot (reuses the read-only endpoint; fail closed).
+    local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, chk_tmo + 2)
+    if resp == nil or resp.reason == nil then
+      freeswitch.consoleLog("ERR", "[ivr_executor] queue_wait: eligibility check failed for queue=" .. queue .. " — CHECK_ERROR\\n")
+      return br["CHECK_ERROR"] or br["_default"]
+    end
+    if resp.reason == "ELIGIBLE" then
+      s:setVariable("queue_wait_reason", "ELIGIBLE")
+      s:setVariable("queue_wait_elapsed", tostring(os.time() - start))
+      freeswitch.consoleLog("INFO", "[ivr_executor] queue_wait: ELIGIBLE queue=" .. queue .. " after " .. tostring(os.time() - start) .. "s\\n")
+      return br["ELIGIBLE"] or br["_default"]
+    end
+    -- Per-reason BUSINESS POLICY (admin-configurable). Recoverable reasons
+    -- default to "wait"; structural reasons (no_members/queue_not_found) are
+    -- 'error'|'overflow' in new nodes but an ABSENT policy field (legacy graph)
+    -- falls back to "wait" to preserve the original behaviour. An unexpected /
+    -- unknown reason fails closed to CHECK_ERROR — never waits as if merely busy.
+    --
+    -- policy_pick(): absent (nil) field → "wait" (legacy preserve, for BOTH
+    -- recoverable and structural). A present-but-INVALID value (empty string,
+    -- unknown string, non-string) is coerced to the per-field SAFE default, so a
+    -- corrupt/imported structural value can never silently degrade to an
+    -- indefinite "wait" — it goes to "error". Published graphs can't carry an
+    -- invalid value (Zod enum), so this only shields non-validated/imported ones.
+    local function policy_pick(v, a1, a2, safe_default)
+      if v == nil then return "wait" end          -- legacy/absent → preserve original wait
+      if type(v) ~= "string" then return safe_default end
+      if v == a1 or v == a2 then return v end     -- valid enum value → honour it
+      return safe_default                         -- present-but-invalid → safe default
+    end
+    local reason = resp.reason
+    local action
+    if     reason == "NO_AVAILABLE_AGENTS"  then action = policy_pick(node.policy_no_available_agents, "wait",  "overflow", "wait")
+    elseif reason == "ALL_AGENTS_PAUSED"    then action = policy_pick(node.policy_all_agents_paused,    "wait",  "overflow", "wait")
+    elseif reason == "NO_AGENTS_LOGGED_IN"  then action = policy_pick(node.policy_no_agents_logged_in,  "wait",  "overflow", "wait")
+    elseif reason == "NO_MEMBERS"           then action = policy_pick(node.policy_no_members,            "error", "overflow", "error")
+    elseif reason == "QUEUE_NOT_FOUND"      then action = policy_pick(node.policy_queue_not_found,       "error", "overflow", "error")
+    else                                         action = "error" end
+    if action == "overflow" then
+      s:setVariable("queue_wait_reason", reason .. ":OVERFLOW")
+      freeswitch.consoleLog("INFO", "[ivr_executor] queue_wait: reason=" .. reason .. " policy=overflow → OVERFLOW\\n")
+      return br["OVERFLOW"] or br["_default"]
+    elseif action == "error" then
+      s:setVariable("queue_wait_reason", reason .. ":CHECK_ERROR")
+      freeswitch.consoleLog("ERR", "[ivr_executor] queue_wait: reason=" .. reason .. " policy=error → CHECK_ERROR\\n")
+      return br["CHECK_ERROR"] or br["_default"]
+    end
+    -- action == "wait": keep holding until eligible or the deadline.
+    -- Deadline precedence: if the check consumed the remaining time, do NOT
+    -- start another cycle (no announcement, no hold) — fall out to OVERFLOW.
+    if not s:ready() or os.time() >= deadline then break end
+
+    -- 2) Optional periodic announcement (never at t=0; only once cadence elapsed).
+    if ann_every > 0 then
+      local elapsed = os.time() - start
+      if elapsed - last_ann >= ann_every then
+        play_prompt(s, node.announcement_source_type, node.announcement_audio_url, node.announcement_text)
+        last_ann = elapsed
+        if not s:ready() or os.time() >= deadline then break end
+      end
+    end
+
+    -- 3) Finite hold chunk (never a looping MOH stream), capped at the time left.
+    local remaining = deadline - os.time()
+    if remaining <= 0 then break end
+    local chunk = interval
+    if chunk > remaining then chunk = remaining end
+    local hsrc = node.hold_source_type or "none"
+    if hsrc == "audio" then
+      local hf = resolve_audio(node.hold_audio_url)
+      if hf then s:streamFile(hf) else s:execute("playback", "silence_stream://" .. (chunk * 1000)) end
+    elseif hsrc == "tts" then
+      local ht = interp(s, node.hold_prompt_text)
+      if ht ~= "" then speak(s, ht) else s:execute("playback", "silence_stream://" .. (chunk * 1000)) end
+    else
+      s:execute("playback", "silence_stream://" .. (chunk * 1000))
+    end
+  end
+
+  -- Caller gone → end quietly; otherwise the absolute deadline expired → OVERFLOW once.
+  if not s:ready() then return nil end
+  s:setVariable("queue_wait_reason", "OVERFLOW")
+  freeswitch.consoleLog("INFO", "[ivr_executor] queue_wait: deadline reached (" .. max_wait .. "s) queue=" .. queue .. " — OVERFLOW\\n")
+  return br["OVERFLOW"] or br["_default"]
+end`,
+    apiEndpoint: { method: 'POST', path: '/api/v1/internal/ivr/queue-eligibility' },
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -839,7 +1555,8 @@ end`,
     description: 'Ring every tier responder simultaneously into one conference',
     ports: 'none',
     footnote: 'Rings all tier responders in parallel (continuous re-ring until any leg answers, recording on first join, caller identity shown on every phone). If the tier already has a live-occupied room, the caller bridges straight into it instead (rejoin). Call control ends here.',
-    summaryTemplate: 'Config ${ers_configuration_id} · ${tier}',
+    summaryTemplate: 'ERS: ${ers_configuration_id} · ${tier}',
+    summaryResolve: { ers_configuration_id: 'ers_config' },
     configSchema: [
       { key: 'ers_configuration_id', label: 'ERS Configuration', fieldType: 'ers_config_ref', required: true, hint: 'Pick from your ERS configurations — the internal ID is stored automatically' },
       { key: 'tier', label: 'Responder Tier', fieldType: 'select', required: true, options: [{ value: 'primary', label: 'Level 1 (Primary)' }, { value: 'secondary', label: 'Level 2 (Secondary)' }] },
@@ -903,8 +1620,10 @@ end`,
     category: 'Emergency',
     description: 'Route by LIVE tier occupancy: Level 1 → Level 2 → queue',
     ports: 'branches',
-    footnote: 'Occupancy is judged by the LIVE conference member count via FreeSWITCH, never the incident status column — a room with members is occupied even if its DB row was marked completed, and vice versa. Branch keys: primary (Level 1 free), secondary (Level 2 free), full (both occupied).',
-    summaryTemplate: 'Config ${ers_configuration_id}',
+    footnote: 'Occupancy is judged by the LIVE conference member count via SIPCommunication, never the incident status column — a room with members is occupied even if its DB row was marked completed, and vice versa. Branch keys: primary (Level 1 free), secondary (Level 2 free), full (both occupied).',
+    summaryTemplate: 'ERS: ${ers_configuration_id}',
+    summaryResolve: { ers_configuration_id: 'ers_config' },
+    portLabels: { primary: 'Level 1 free', secondary: 'Level 2 free', full: 'Both busy' },
     configSchema: [
       { key: 'ers_configuration_id', label: 'ERS Configuration', fieldType: 'ers_config_ref', required: true, hint: 'Pick from your ERS configurations — the internal ID is stored automatically' },
       { key: 'branches', label: 'Routes (primary / secondary / full)', fieldType: 'branches_map', required: true, hint: 'primary: Level 1 free · secondary: Level 2 free · full: both occupied' },
@@ -936,7 +1655,8 @@ end`,
     description: 'Hold in queue until a tier frees up (Level 1 priority)',
     ports: 'next',
     footnote: 'Plays the hold announcement, enqueues the caller, and polls tier occupancy (live member count). When a tier frees, the caller auto-connects with Level 1 priority. The Next Node is the FALLBACK when the wait cap is hit or the queue entry is cancelled.',
-    summaryTemplate: 'Wait ${max_wait_seconds}s · Config ${ers_configuration_id}',
+    summaryTemplate: 'Wait ${max_wait_seconds}s · ERS: ${ers_configuration_id}',
+    summaryResolve: { ers_configuration_id: 'ers_config' },
     configSchema: [
       { key: 'ers_configuration_id', label: 'ERS Configuration', fieldType: 'ers_config_ref', required: true, hint: 'Pick from your ERS configurations — the internal ID is stored automatically' },
       {
@@ -1009,7 +1729,8 @@ end`,
     description: 'PIN-gate, record a message, broadcast to all contacts',
     ports: 'next',
     footnote: 'Full blast trigger in one node: collects and verifies the PIN (3 attempts), records the initiator\'s message, and broadcasts to every contact\'s extension AND mobile number. Next Node runs after the blast is confirmed started.',
-    summaryTemplate: 'Config ${ens_configuration_id}',
+    summaryTemplate: 'ENS: ${ens_configuration_id}',
+    summaryResolve: { ens_configuration_id: 'ens_config' },
     configSchema: [
       { key: 'ens_configuration_id', label: 'ENS Configuration', fieldType: 'ens_config_ref', hint: 'Leave blank to resolve from the dialed number' },
       {
@@ -1075,7 +1796,7 @@ local function exec_ens_blast_record(s, node)
   -- Resolve configuration_id (node value, else lookup by dialed number)
   local cfg_id = node.ens_configuration_id
   if not cfg_id then
-    local lookup = get("/ens/lookup?number=" .. url_encode(dest))
+    local lookup = get("/ens/lookup?number=" .. url_encode(dest) .. "&ivr_number=" .. url_encode(CALL_NUMBER))
     if lookup and lookup.success and lookup.data then
       cfg_id = lookup.data.configuration_id
     end
@@ -1143,7 +1864,8 @@ end`,
     description: 'Resolve ENS config from inbound number, authorize caller, play latest campaign recording',
     ports: 'branches',
     footnote: 'Routes by authorization state: active (authorized + playable campaign found — audio plays before routing), unauthorized (caller not in any campaign destination for this number), no_campaign (authorized but no campaign exists yet), expired (authorized but retention window passed). ENS configuration is resolved automatically from the dialled number via emergency_numbers — no manual config selection.',
-    summaryTemplate: 'ENS Playback',
+    summaryTemplate: 'Play latest ENS message',
+    portLabels: { active: 'Played', unauthorized: 'Not authorized', no_campaign: 'No message', expired: 'Expired' },
     configSchema: [
       { key: 'branches', label: 'Routes (active / unauthorized / no_campaign / expired)', fieldType: 'branches_map', required: true, hint: 'active: caller heard audio · unauthorized: not in campaign list · no_campaign: no blast sent yet · expired: retention window passed' },
     ],
@@ -1188,7 +1910,7 @@ local function exec_ens_playback(s, node)
   -- 1. Resolve ENS configuration from the inbound emergency number.
   --    All announcement source_type/audio_url fields come from the ENS
   --    configuration, keyed by inbound number — guaranteed per-config isolation.
-  local lookup = get("/ens/lookup?number=" .. url_encode(dest))
+  local lookup = get("/ens/lookup?number=" .. url_encode(dest) .. "&ivr_number=" .. url_encode(CALL_NUMBER))
   if not lookup or not lookup.success or not lookup.data then
     freeswitch.consoleLog("ERR", "[ivr_executor] ens_playback: lookup failed for number=" .. dest .. "\\n")
     speak(s, "This playback number is not configured. Please contact your system administrator.")
@@ -1247,7 +1969,7 @@ local function exec_ens_playback(s, node)
     end
 
     if audio_file then
-      s:execute("playback", audio_file)
+      s:execute("playback", no_api_expand(audio_file))
       get("/ens/campaigns/" .. url_encode(tostring(latest.campaign_id or "")) ..
           "/playback-log?caller=" .. url_encode(caller))
     else
@@ -1272,6 +1994,6 @@ export function getNodeType(type) {
 
 // Public shape for the frontend — never leak Lua handler source over the API.
 export function publicNodeTypes() {
-  return NODE_TYPE_REGISTRY.map(({ type, label, icon, bg, border, color, category, description, ports, configSchema, footnote, summaryTemplate }) =>
-    ({ type, label, icon, bg, border, color, category, description, ports, configSchema, footnote, summaryTemplate }));
+  return NODE_TYPE_REGISTRY.map(({ type, label, icon, bg, border, color, category, description, ports, branchKeys, digitBranches, portLabels, summaryResolve, configSchema, footnote, summaryTemplate, panelIntro }) =>
+    ({ type, label, icon, bg, border, color, category, description, ports, branchKeys, digitBranches, portLabels, summaryResolve, configSchema, footnote, summaryTemplate, panelIntro }));
 }

@@ -33,7 +33,7 @@ WAV file written to recordings_dir/ivr_tts/; FreeSWITCH plays it back
 
 Port by deployment method:
 - **Docker**: `http://piper:5000` (Docker network hostname, set by docker-compose)
-- **Source/DEV**: `http://127.0.0.1:5002` (set `PIPER_BACKEND_URL` and `PIPER_LUA_URL` in backend `.env.dev`)
+- **Source/DEV**: `http://127.0.0.1:5002` (set via `PIPER_URL` in backend `.env.dev` and FreeSWITCH env)
 
 The React browser never calls this service directly.
 
@@ -161,9 +161,9 @@ latency on a freshly started instance.
 
 ### ENRS backend integration
 
-Set `PIPER_BACKEND_URL=http://127.0.0.1:5002` and `PIPER_LUA_URL=http://127.0.0.1:5002` in
-`backend/.env.dev`. `deploymentEngine.js` reads `PIPER_LUA_URL` (via `config.piper.luaUrl`)
-and embeds it into `ivr_executor.lua` at deploy time.
+Set `PIPER_URL=http://127.0.0.1:5002` in `backend/.env.dev`.
+Set the same value in the FreeSWITCH environment so `deploymentEngine.js` embeds the
+correct URL when generating `ivr_executor.lua` at deploy time.
 
 ### Running tests from source
 

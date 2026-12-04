@@ -1,7 +1,9 @@
+import { notify } from '../../ui/Toast.jsx';
 import { useState } from 'react';
-import { CheckCircle2, Upload, History, Phone, AlertTriangle, Loader2, Save, FlaskConical, Pencil, ListChecks } from 'lucide-react';
+import { CheckCircle2, Upload, History, Phone, AlertTriangle, Loader2, Save, FlaskConical, Pencil, ListChecks, ArrowLeft } from 'lucide-react';
 import Modal from '../../ui/Modal.jsx';
 import { api } from '../../../api/client.js';
+import { describePublishFailure, publishBlockedReason } from '../../../hooks/autosave.js';
 
 function humaniseError(err) {
   return err.replace(/^node [^\s:]+[.:]?\s*/, '').trim() || err;
@@ -12,6 +14,8 @@ export default function BuilderToolbar({
   dirty,
   saving,
   saveError,
+  layoutDirty = false,     // only node positions changed — saved on Save click or with the next real edit
+  draftConflict = false,   // draft changed elsewhere: publishing now would publish THAT draft
   errors,
   warnings,
   onValidate,
@@ -20,8 +24,10 @@ export default function BuilderToolbar({
   onShowBind,
   onFlowChange,
   onSaveNow,
+  onDraftConflict,         // (conflict) => void — publish refused: the stored draft changed elsewhere
   onToggleErrors,
   showErrors,
+  onBack,
 }) {
   const [showPublish, setShowPublish] = useState(false);
   const [changeNotes, setChangeNotes] = useState('');
@@ -68,7 +74,7 @@ export default function BuilderToolbar({
       const r = await api.ivr.update(flow.flow_uuid, { is_test_flow: !flow.is_test_flow });
       onFlowChange?.(r.flow);
     } catch (e) {
-      alert(e.message);
+      notify(e.message);
     } finally {
       setSavingTestFlag(false);
     }
@@ -84,17 +90,28 @@ export default function BuilderToolbar({
     setValidating(false);
   }
 
+  // The server publishes the STORED draft: never publish while what this window
+  // shows is not saved yet (saving, unsaved edits or node moves, failed save).
+  const publishWait = publishBlockedReason({ dirty, layoutDirty, saving });
+
   async function handlePublish() {
+    if (publishWait) { setPubError(publishWait); return; }
     setPubError('');
     setPublishing(true);
     try {
-      const r = await api.ivr.publish(flow.flow_uuid, changeNotes);
+      // Send the fingerprint of the draft this window shows, so the server refuses
+      // to publish a newer draft saved elsewhere (KF-31).
+      const r = await api.ivr.publish(flow.flow_uuid, changeNotes, flow.draft_hash);
       onPublished?.(r.version);
       setShowPublish(false);
       setChangeNotes('');
       setLastValidation(null);
     } catch (e) {
-      setPubError(e.data?.errors?.join(' · ') || e.message || 'Publish failed');
+      const { conflict, message } = describePublishFailure(e, 'publish');
+      // A conflict raises the same banner as a save conflict; the dialog then shows
+      // "Publishing is blocked", so no second message (plain words if no banner).
+      if (conflict && onDraftConflict) { onDraftConflict(conflict); setPubError(''); }
+      else setPubError(message);
     } finally {
       setPublishing(false);
     }
@@ -119,26 +136,39 @@ export default function BuilderToolbar({
 
     // Graph is valid — flush pending autosave so the DB has the latest graph
     // before we snapshot it as a published version.
-    if ((dirty || saving) && onSaveNow) {
+    if ((dirty || layoutDirty || saving) && onSaveNow) {
       try {
         await onSaveNow();
       } catch (e) {
-        setPubError('Could not save before publishing: ' + (e.message || 'Save failed'));
+        // A draft conflict is already shown by the banner (set by the failed save)
+        // and the "Publishing is blocked" note — never the raw code (KF-32 F10).
+        const { conflict, message } = describePublishFailure(e, 'save');
+        setPubError(conflict && onDraftConflict ? '' : message);
       }
     }
   }
 
   return (
     <>
-      <div className="flex items-center gap-2 px-4 py-2.5 border-b border-surface-border
-                      bg-surface-panel shrink-0 min-w-0 overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2 border-b border-surface-border
+                      bg-surface-panel shrink-0 min-w-0">
+        {/* Back + breadcrumb (merged from the former separate top bar) */}
+        {onBack && (
+          <button onClick={onBack} title="Back to IVR Flows" aria-label="Back to IVR Flows"
+                  className="btn-ghost p-1.5 text-text-muted hover:text-text-primary shrink-0
+                             focus:outline-none focus:ring-2 focus:ring-primary/25 rounded-md">
+            <ArrowLeft size={15} />
+          </button>
+        )}
+        <span className="text-[11px] text-text-muted shrink-0 hidden sm:inline">IVR Flows /</span>
+
         {/* Flow name + rename */}
-        <div className="flex items-center gap-1.5 flex-1 min-w-0 group">
+        <div className="flex items-center gap-1.5 flex-1 min-w-[10rem] group">
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-text-primary truncate">
+            <p className="text-[13px] font-semibold text-text-primary truncate leading-tight">
               {flow?.name || 'IVR Flow'}
             </p>
-            <p className="text-[10px] text-text-muted">
+            <p className="text-[10px] text-text-muted leading-tight">
               {flow?.organization_name || 'IVR Builder'}
             </p>
           </div>
@@ -159,7 +189,22 @@ export default function BuilderToolbar({
           {saving && <><Loader2 size={11} className="animate-spin text-text-muted" /><span className="text-text-muted">Saving…</span></>}
           {!saving && saveError && <><AlertTriangle size={11} className="text-red-400" /><span className="text-red-400" title={saveError}>Save failed</span></>}
           {!saving && !saveError && dirty && <><Save size={11} className="text-yellow-500" /><span className="text-yellow-500">Unsaved</span></>}
-          {!saving && !saveError && !dirty && <span className="text-text-muted">Saved</span>}
+          {!saving && !saveError && !dirty && layoutDirty && (
+            <><Save size={11} className="text-yellow-500" /><span className="text-yellow-500" title="Node positions are saved when you click Save or with your next change to the flow.">Layout not saved</span></>
+          )}
+          {!saving && !saveError && !dirty && !layoutDirty && <span className="text-text-muted">Saved</span>}
+          {onSaveNow && (
+            <button
+              type="button"
+              onClick={() => onSaveNow().catch(() => {})}
+              disabled={saving || draftConflict || !(dirty || layoutDirty || saveError)}
+              title="Save the draft now (Ctrl+S). Changes to the flow also save automatically; node positions only when you click Save."
+              className="ml-1 btn-ghost text-[11px] px-2 py-0.5 rounded border border-surface-border
+                         disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Save
+            </button>
+          )}
         </div>
 
         {/* Published version pill */}
@@ -295,7 +340,7 @@ export default function BuilderToolbar({
           <div className="space-y-4">
             <p className="text-xs text-text-muted">
               Publishing <strong className="text-text-primary">"{flow?.name}"</strong> will make
-              this version live on FreeSWITCH immediately on the next inbound call.
+              this version live on SIPCommunication immediately on the next inbound call.
             </p>
 
             {/* Validation summary */}
@@ -349,9 +394,23 @@ export default function BuilderToolbar({
               />
             </div>
 
+            {draftConflict && (
+              <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
+                Publishing is blocked: this draft was changed somewhere else. Reload the latest draft first.
+              </p>
+            )}
+
             {pubError && (
               <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
                 {pubError}
+              </p>
+            )}
+
+            {/* Why Publish is greyed out while the draft is not saved (one line, no duplicate of pubError) */}
+            {!pubError && !draftConflict && !validating && lastValidation?.valid && publishWait && (
+              <p className="text-xs text-text-muted flex items-center gap-1.5">
+                {saving && <Loader2 size={11} className="animate-spin" />}
+                {publishWait}
               </p>
             )}
 
@@ -361,7 +420,8 @@ export default function BuilderToolbar({
               </button>
               <button
                 onClick={handlePublish}
-                disabled={publishing || validating || (lastValidation && !lastValidation.valid)}
+                disabled={draftConflict || publishing || validating || !!publishWait || (lastValidation && !lastValidation.valid)}
+                title={publishWait || undefined}
                 className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg
                            bg-brand text-white hover:bg-brand/90 font-medium transition-colors
                            disabled:opacity-50 disabled:cursor-not-allowed"

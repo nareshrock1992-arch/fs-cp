@@ -1,3 +1,4 @@
+import { notify } from '../../components/ui/Toast.jsx';
 import { useEffect, useState, useCallback } from 'react';
 import {
   Rocket, CheckCircle, XCircle, AlertTriangle, Clock, RefreshCw,
@@ -6,6 +7,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
+import { can } from '../../auth/permissions.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 
 // ── Status Chips ──────────────────────────────────────────────────────────────
@@ -56,7 +58,7 @@ function FlowDeployStatus({ flow }) {
 
 // ── Flow Row ──────────────────────────────────────────────────────────────────
 
-function FlowRow({ flow, onDeploy, deploying }) {
+function FlowRow({ flow, onDeploy, deploying, showTenant = false }) {
   const [expanded, setExpanded] = useState(false);
   const [history, setHistory]   = useState(null);
 
@@ -89,6 +91,9 @@ function FlowRow({ flow, onDeploy, deploying }) {
             <FlowDeployStatus flow={flow} />
           </div>
           <div className="flex items-center gap-3 mt-0.5 text-[10px] text-text-muted">
+            {showTenant && (
+              <span data-testid="flow-tenant">Tenant: {flow.tenant_name || '—'}</span>
+            )}
             {flow.bound_numbers?.length > 0 ? (
               <span className="flex items-center gap-1">
                 <Phone size={9} />
@@ -110,7 +115,7 @@ function FlowRow({ flow, onDeploy, deploying }) {
           <button
             onClick={() => onDeploy(flow.flow_uuid)}
             disabled={!canDeploy || deploying[flow.flow_uuid]}
-            title={canDeploy ? 'Deploy to FreeSWITCH' : 'Publish the flow first'}
+            title={canDeploy ? 'Deploy to SIPCommunication' : 'Publish the flow first'}
             className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg
                        bg-brand text-white hover:bg-brand/90
                        disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
@@ -161,10 +166,11 @@ function FlowRow({ flow, onDeploy, deploying }) {
 // ── Diagnostics Panel ─────────────────────────────────────────────────────────
 
 function DiagnosticsPanel() {
+  // reloadxml and the legacy-extension fix act on the shared dialplan: platform administrators only.
+  const isPlatformAdmin = useAuthStore(s => s.user?.role === 'SUPER_ADMIN');
   const [result,     setResult]     = useState(null);
   const [loading,    setLoading]    = useState(false);
   const [paths,      setPaths]      = useState(null);
-  const [disabling,  setDisabling]  = useState(null);
 
   const run = async () => {
     setLoading(true);
@@ -187,28 +193,9 @@ function DiagnosticsPanel() {
   const doReloadXml = async () => {
     try {
       await api.deployment.reloadXml();
-      alert('reloadxml executed successfully');
+      notify('reloadxml executed successfully', 'success');
     } catch (e) {
-      alert('reloadxml failed: ' + e.message);
-    }
-  };
-
-  const disableConflict = async (conflict) => {
-    const ok = confirm(
-      `Disable legacy extension "${conflict.extension_name}" in ${conflict.file}?\n\n` +
-      `This comments out (does not delete) the block that matches number "${conflict.number}" ` +
-      `via expression "${conflict.expression}". It can be re-enabled by editing the file and ` +
-      `removing the comment wrapper.`
-    );
-    if (!ok) return;
-    setDisabling(`${conflict.file}::${conflict.extension_name}`);
-    try {
-      await api.deployment.disableLegacyExtension(conflict.file, conflict.extension_name);
-      await run();
-    } catch (e) {
-      alert('Failed to disable extension: ' + e.message);
-    } finally {
-      setDisabling(null);
+      notify('reloadxml failed: ' + e.message);
     }
   };
 
@@ -222,7 +209,7 @@ function DiagnosticsPanel() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <p className="text-sm font-semibold text-text-primary">FreeSWITCH Integration Diagnostics</p>
+          <p className="text-sm font-semibold text-text-primary">SIPCommunication Integration Diagnostics</p>
           {result && (
             <p className="text-[10px] text-text-muted mt-0.5">
               {result.summary.pass} pass · {result.summary.warn} warn · {result.summary.fail} fail
@@ -231,13 +218,13 @@ function DiagnosticsPanel() {
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button
+          {isPlatformAdmin && (<button
             onClick={doReloadXml}
             className="text-xs px-3 py-1.5 rounded-lg border border-surface-border
                        text-text-muted hover:text-brand hover:border-brand transition-colors flex items-center gap-1.5"
           >
             <RefreshCw size={11} /> reloadxml
-          </button>
+          </button>)}
           <button
             onClick={run}
             disabled={loading}
@@ -297,14 +284,13 @@ function DiagnosticsPanel() {
         </div>
       )}
 
-      {/* Conflicting legacy extensions — one-click disable */}
+      {/* Conflicting legacy extensions — R1: FS-ENRS no longer edits files it does not manage */}
       {result?.conflicts?.length > 0 && (
         <div className="card space-y-2">
           <p className="text-[10px] font-medium text-amber-500 uppercase tracking-wide mb-1 flex items-center gap-1.5">
             <AlertTriangle size={11} /> Conflicting Legacy Extensions
           </p>
           {result.conflicts.map((c, i) => {
-            const key = `${c.file}::${c.extension_name}`;
             return (
               <div key={i} className="flex items-start gap-3 px-3 py-2.5 rounded-lg border border-amber-500/20 bg-amber-500/5">
                 <div className="flex-1 min-w-0">
@@ -318,15 +304,10 @@ function DiagnosticsPanel() {
                   </p>
                   <p className="text-[10px] text-text-muted mt-0.5">{c.message}</p>
                 </div>
-                <button
-                  onClick={() => disableConflict(c)}
-                  disabled={disabling === key}
-                  className="text-[10px] px-2.5 py-1.5 rounded-lg border border-amber-500/30
-                             text-amber-500 hover:bg-amber-500/10 transition-colors shrink-0
-                             disabled:opacity-50"
-                >
-                  {disabling === key ? 'Disabling…' : 'Disable'}
-                </button>
+                <p className="text-[10px] text-text-muted max-w-[16rem] shrink-0" data-testid="legacy-conflict-note">
+                  View only: FS-ENRS does not change customer dialplan files. Ask your FreeSWITCH administrator to remove or
+                  rename this extension. A controlled, reversible fix from FS-ENRS is planned for a later release (R3).
+                </p>
               </div>
             );
           })}
@@ -337,7 +318,7 @@ function DiagnosticsPanel() {
       {paths && (
         <div className="card">
           <p className="text-[10px] font-medium text-text-muted uppercase tracking-wide mb-3 flex items-center gap-1.5">
-            <FolderOpen size={11} /> Configured FreeSWITCH Paths
+            <FolderOpen size={11} /> Configured SIPCommunication Paths
           </p>
           <div className="space-y-1.5">
             {Object.entries(paths).map(([key, val]) => (
@@ -364,7 +345,9 @@ export default function DeploymentDashboard() {
 
   const user           = useAuthStore(s => s.user);
   const activeTenantId = useAuthStore(s => s.activeTenantId);
-  const canEdit = user?.role === 'ADMIN';
+  // SUPER_ADMIN deploys any tenant's flow; under All Tenants the backend uses the flow's own tenant.
+  const canEdit = can(user, 'ivr.deploy');
+  const showTenant = user?.role === 'SUPER_ADMIN';
 
   const loadFlows = useCallback(async () => {
     setLoading(true);
@@ -381,7 +364,7 @@ export default function DeploymentDashboard() {
   useEffect(() => { loadFlows(); }, [loadFlows]);
 
   const handleDeploy = async (uuid) => {
-    if (!canEdit) return alert('Admin access required');
+    if (!canEdit) return notify('Admin access required');
     setDeploying(d => ({ ...d, [uuid]: true }));
     setReport(null);
     try {
@@ -404,7 +387,7 @@ export default function DeploymentDashboard() {
     <div className="space-y-6">
       <PageHeader
         title="Deployment Dashboard"
-        description="Deploy IVR flows to FreeSWITCH and verify integration"
+        description="Deploy IVR flows to SIPCommunication and verify integration"
         icon={Rocket}
       />
 
@@ -489,6 +472,7 @@ export default function DeploymentDashboard() {
                   flow={f}
                   onDeploy={handleDeploy}
                   deploying={deploying}
+                  showTenant={showTenant}
                 />
               ))}
             </div>

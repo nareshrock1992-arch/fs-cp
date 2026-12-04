@@ -1,25 +1,37 @@
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2 } from 'lucide-react';
 import { useZoomPan } from '../../../hooks/useZoomPan.js';
 import { useNodeTypes } from '../../../hooks/useNodeTypes.js';
-import { getPortKeysForNode } from './nodePorts.js';
+import { useConfigOptions } from '../../../hooks/useConfigOptions.js';
+import { getPortKeysForNode, labelFor } from './nodePorts.js';
+import { menuExitLabel } from '../panels/menu/menuModel.js';
+import { nodeDisplayNames } from './nodeIdentity.js';
 import FlowNode, { NODE_WIDTH, NODE_HEIGHT } from './FlowNode.jsx';
+import { PORT_INSET, portCenterY, nodeHeight } from './nodeGeometry.js';
 import FlowEdge, { DraftEdge } from './FlowEdge.jsx';
+import { shouldReportViewport } from './viewportSync.js';
+
+// Human-readable Condition operators for the canvas summary (display only —
+// the stored operator token is unchanged).
+const OPERATOR_LABELS = {
+  '==': '=', '!=': '≠', gt: '>', gte: '≥', lt: '<', lte: '≤',
+  contains: 'contains', starts_with: 'starts with', ends_with: 'ends with',
+  exists: 'is set', not_exists: 'is empty',
+  ens_pin_valid: 'PIN valid', ens_callback_valid: 'callback valid',
+  time_of_day: 'time in range', day_of_week: 'day is',
+};
 
 // ── Port position relative to node top-left (canvas coords) ──────────────────
 
 function portPosition(node, portKey, allPorts) {
-  const portIndex = allPorts.indexOf(portKey);
-  const portCount = allPorts.length;
-  const x = node.x + NODE_WIDTH;
-  const bodyStart  = 52;
-  const portSpacing = portCount > 0 ? Math.min(22, (NODE_HEIGHT - bodyStart) / portCount) : 0;
-  const y = node.y + bodyStart + Math.max(0, portIndex) * portSpacing + 10;
+  // Anchor to the exact rendered dot centre (see nodeGeometry + ConnectionDot).
+  const x = node.x + NODE_WIDTH - PORT_INSET;
+  const y = node.y + portCenterY(allPorts.indexOf(portKey));
   return { x, y };
 }
 
-function inputPosition(node) {
-  return { x: node.x, y: node.y + NODE_HEIGHT / 2 };
+function inputPosition(node, height = NODE_HEIGHT) {
+  return { x: node.x, y: node.y + height / 2 };
 }
 
 // ── Edge colours keyed by port ────────────────────────────────────────────────
@@ -143,9 +155,39 @@ export default function FlowCanvas({
   const { transform, setTransform, transformRef, cssTransform, onWheel, pan, zoomTo, reset, toCanvas } = useZoomPan();
   const { byType, nodeTypes } = useNodeTypes();
   const portKeysFor = useCallback(
-    (node) => getPortKeysForNode(node, byType[node.type]?.ports),
+    (node) => getPortKeysForNode(node, byType[node.type]?.ports, byType[node.type]?.branchKeys),
     [byType]
   );
+
+  // Name resolvers for the canvas summary: config ids → config names, target
+  // node id → its name (an unnamed node gets its stand-in, e.g. "Hangup 2"),
+  // operator token → readable text. Data already in memory; falls back to the
+  // raw value if a name isn't loaded.
+  const { options: ensOptions } = useConfigOptions('ens');
+  const { options: ersOptions } = useConfigOptions('ers');
+  const displayNames = useMemo(() => nodeDisplayNames(nodes, byType), [nodes, byType]);
+  const summaryResolvers = useMemo(() => {
+    const nameOf = (opts, id) => {
+      const o = (opts || []).find(x => String(x.id) === String(id));
+      return o?.name;
+    };
+    return {
+      ens_config: id => nameOf(ensOptions, id),
+      ers_config: id => nameOf(ersOptions, id),
+      node: id => displayNames[id],
+      displayName: id => displayNames[id],
+      operator: op => OPERATOR_LABELS[op],
+    };
+  }, [ensOptions, ersOptions, displayNames]);
+
+  // Friendly wire label for an edge, mirroring the port-dot labels. Menu wires
+  // use the Menu exit names without the destination (the wire already shows it).
+  const edgeLabelFor = useCallback((edge) => {
+    if (edge.fromPort === 'next' || edge.fromPort === 'goto') return undefined;
+    const from = nodes[edge.from];
+    if (from?.type === 'gather') return menuExitLabel(from, edge.fromPort, { withTarget: false });
+    return labelFor(edge.fromPort, byType[from?.type]?.portLabels);
+  }, [byType, nodes]);
 
   const [draft,          setDraft]          = useState(null);
   const [guides,         setGuides]         = useState([]);
@@ -156,18 +198,25 @@ export default function FlowCanvas({
 
   // ── Viewport persistence ──────────────────────────────────────────────────
   // Restore the saved pan+zoom once when the flow first loads (savedViewport
-  // transitions from null to an object).  After that, notify the parent of
-  // any user-initiated transform changes so the position can be auto-saved.
+  // transitions from null to an object).  After that, notify the parent only
+  // when the user really pans or zooms.
+  //
+  // KF-26: the old one-shot "skip next notify" flag was consumed in the same
+  // commit as the restore, so the restored viewport was reported as a user pan
+  // and the draft was autosaved on every open/reload. Now we remember the
+  // viewport the parent already knows (initial, restored or last reported) and
+  // compare at the moment the debounce fires.
 
   const viewportRestoredRef = useRef(false);
-  const skipNextVpNotifyRef = useRef(false);
+  const knownViewportRef    = useRef({ ...transform }); // initial transform = baseline
 
   // One-time restore: apply savedViewport the first time it becomes available.
   useEffect(() => {
     if (savedViewport && !viewportRestoredRef.current) {
       viewportRestoredRef.current = true;
-      skipNextVpNotifyRef.current = true; // suppress the echo notification
-      setTransform({ x: savedViewport.x, y: savedViewport.y, scale: savedViewport.scale });
+      const vp = { x: savedViewport.x, y: savedViewport.y, scale: savedViewport.scale };
+      knownViewportRef.current = vp; // the parent already has this one
+      setTransform(vp);
     }
   }, [savedViewport, setTransform]);
 
@@ -175,13 +224,14 @@ export default function FlowCanvas({
   const vpNotifyTimerRef = useRef(null);
   useEffect(() => {
     if (!onViewportChange) return;
-    if (skipNextVpNotifyRef.current) {
-      skipNextVpNotifyRef.current = false;
-      return;
-    }
+    if (!shouldReportViewport(knownViewportRef.current, transform)) return;
     clearTimeout(vpNotifyTimerRef.current);
     vpNotifyTimerRef.current = setTimeout(() => {
-      onViewportChange({ x: transform.x, y: transform.y, scale: transform.scale });
+      const cur = transformRef.current;
+      if (!shouldReportViewport(knownViewportRef.current, cur)) return;
+      const vp = { x: cur.x, y: cur.y, scale: cur.scale };
+      knownViewportRef.current = vp;
+      onViewportChange(vp);
     }, 400);
     return () => clearTimeout(vpNotifyTimerRef.current);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -189,6 +239,9 @@ export default function FlowCanvas({
 
   // Clipboard for copy/paste
   const clipboardRef = useRef(null);
+
+  // Hovered node → highlight its connected edges, dim the rest (trace the path).
+  const [hoveredNodeId, setHoveredNodeId] = useState(null);
 
   // Node context menu (right-click)
   const handleContextMenu = useCallback((nodeId, e) => {
@@ -387,7 +440,7 @@ export default function FlowCanvas({
     const minX = Math.min(...xs) - 40;
     const minY = Math.min(...ys) - 40;
     const maxX = Math.max(...xs) + NODE_WIDTH  + 40;
-    const maxY = Math.max(...ys) + NODE_HEIGHT + 40;
+    const maxY = Math.max(...nodeList.map(n => n.y + nodeHeight(portKeysFor(n).length))) + 40;
     const el   = canvasRef.current;
     if (!el) return;
     const { width, height } = el.getBoundingClientRect();
@@ -524,7 +577,7 @@ export default function FlowCanvas({
     <div
       ref={canvasRef}
       className="canvas-bg relative overflow-hidden"
-      style={{ width: '100%', height: '100%', background: '#0d1117', cursor: canvasCursor }}
+      style={{ width: '100%', height: '100%', background: 'rgb(var(--canvas-bg))', cursor: canvasCursor }}
       onPointerDown={(e) => { handleCanvasPointerDown(e); handleMiddleDown(e); }}
       onClick={handleCanvasClick}
       onDoubleClick={handleCanvasDblClick}
@@ -541,7 +594,7 @@ export default function FlowCanvas({
             width={20 * transform.scale}
             height={20 * transform.scale}
             patternUnits="userSpaceOnUse">
-            <circle cx={1} cy={1} r={0.7} fill="#1a2535" />
+            <circle cx={1} cy={1} r={0.7} fill="rgb(var(--canvas-grid-minor))" />
           </pattern>
           {/* Major grid — 100px dots (every 5 minor) */}
           <pattern id="grid-major"
@@ -550,7 +603,7 @@ export default function FlowCanvas({
             width={100 * transform.scale}
             height={100 * transform.scale}
             patternUnits="userSpaceOnUse">
-            <circle cx={1} cy={1} r={1.3} fill="#243045" />
+            <circle cx={1} cy={1} r={1.3} fill="rgb(var(--canvas-grid-major))" />
           </pattern>
         </defs>
         <rect width="100%" height="100%" fill="url(#grid-minor)" />
@@ -585,14 +638,17 @@ export default function FlowCanvas({
           {edges.map(edge => {
             if (!nodes[edge.from] || !nodes[edge.to]) return null;
             const from = getPortPos(edge.from, edge.fromPort);
-            const to   = inputPosition(nodes[edge.to]);
+            const to   = inputPosition(nodes[edge.to], nodeHeight(portKeysFor(nodes[edge.to]).length));
+            const touchesHovered = hoveredNodeId && (edge.from === hoveredNodeId || edge.to === hoveredNodeId);
             return (
               <FlowEdge
                 key={edge.id}
                 fromX={from.x} fromY={from.y}
                 toX={to.x}    toY={to.y}
-                label={edge.fromPort !== 'next' && edge.fromPort !== 'goto' ? edge.fromPort : undefined}
+                label={edgeLabelFor(edge)}
                 color={edgeColor(edge.fromPort)}
+                highlighted={!!touchesHovered}
+                dimmed={!!hoveredNodeId && !touchesHovered}
                 onDoubleClick={() => onDisconnect(edge.from, edge.fromPort)}
               />
             );
@@ -625,6 +681,8 @@ export default function FlowCanvas({
             isEntry={entryNodeId === node.id}
             hasErrors={!!(errors[node.id]?.length)}
             hasWarnings={!!(warnings?.[node.id]?.length)}
+            errorCount={errors[node.id]?.length || 0}
+            warningCount={warnings?.[node.id]?.length || 0}
             edges={edges}
             scale={transform.scale}
             onSelect={onSelect}
@@ -634,6 +692,8 @@ export default function FlowCanvas({
             onDragStart={handleNodeDragStart}
             onDragEnd={handleNodeDragEnd}
             onContextMenu={handleContextMenu}
+            onHover={setHoveredNodeId}
+            summaryResolvers={summaryResolvers}
             onPortClick={(targetId) => {
               if (draft) {
                 onConnect(draft.fromNode, draft.fromPort, targetId);

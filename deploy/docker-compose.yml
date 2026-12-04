@@ -327,6 +327,11 @@ services:
       FS_STORAGE_DIR: ${FS_STORAGE_DIR}
       FS_DB_DIR: ${FS_DB_DIR}
       FS_LOG_DIR: ${FS_LOG_DIR}
+      # FreeSWITCH group id — the backend applies this group to the generated Lua
+      # so a NON-ROOT freeswitch user can read it. Empty when host FreeSWITCH runs as
+      # root (no group enforcement needed). See docker-compose.fs-nonroot.yml and
+      # provision-fs-ownership.sh for the non-root path.
+      FS_GID: ${FS_GID:-}
 
       # JWT — ENRS uses dual-token system
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}

@@ -1,0 +1,19 @@
+# =============================================================================
+# Optional override — NON-ROOT host FreeSWITCH only.
+# =============================================================================
+# Adds the host FreeSWITCH group (FS_GID) as a SUPPLEMENTARY group of the
+# enrs-backend container's `node` process, so the backend can set that group on
+# the artifacts it generates (and write into the setgid ENRS directories that
+# ./provision-fs-ownership.sh prepares). The backend UID/USER is NOT changed.
+#
+# Use ONLY when host FreeSWITCH runs as a non-root user, together with
+# FS_GID=<real numeric host FreeSWITCH GID> in .env:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.fs-nonroot.yml up -d
+#
+# For root host FreeSWITCH, DO NOT use this file — the base docker-compose.yml
+# alone is the default path and never references FS_GID.
+services:
+  enrs-backend:
+    group_add:
+      - "${FS_GID}"

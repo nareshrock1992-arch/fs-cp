@@ -1,5 +1,8 @@
-import { GraphSchema, AnyNodeSchema } from '../validators/ivrValidator.js';
+import { GraphSchema, AnyNodeSchema, PublishedGraphSchema, PublishedNodeSchema, nodeSecurityIssues } from '../validators/ivrValidator.js';
 import { query } from '../db/pool.js';
+
+// "${word " or "${word(" is an API call, "${a${b}}" builds one; "${name}" is neither.
+export const API_EXPANSION_RE = /\$\{\s*[\w.-]*(?:[\s(]|\$\{)/;
 
 /**
  * Two-pass IVR graph validator.
@@ -8,8 +11,14 @@ import { query } from '../db/pool.js';
  * Pass 2 — Graph integrity: cycle detection (DFS), dangling refs, DB ID existence.
  *
  * Returns { valid, errors, warnings, stats }.
+ *
+ * alreadyPublished: the graph is a version that was published before (Deploy). The
+ * publish-time security rules (inline transfer, protected variable names, API forms in
+ * ${...}) were added after such versions could be published, so for them those rules are
+ * reported as warnings instead of refusing the deploy, as before. Publish still refuses
+ * them, and the executor enforces them during the call.
  */
-export async function validateGraph(graph, tenantId) {
+export async function validateGraph(graph, tenantId, { alreadyPublished = false } = {}) {
   const errors   = [];
   const warnings = [];
 
@@ -54,16 +63,19 @@ export async function validateGraph(graph, tenantId) {
 
   for (const [nid, node] of Object.entries(g.nodes || {})) {
     if (!node || typeof node !== 'object') continue; // already caught in pre-flight
-    const r = AnyNodeSchema.safeParse(node);
+    const r = (alreadyPublished ? PublishedNodeSchema : AnyNodeSchema).safeParse(node);
     if (!r.success) {
       for (const issue of r.error.issues) {
         errors.push(`node ${nid}.${issue.path.join('.') || 'type'}: ${issue.message}`);
       }
     }
+    if (alreadyPublished) {
+      for (const msg of nodeSecurityIssues(node)) warnings.push(`node ${nid}.${msg} (already published: deployed as before; republishing refuses it)`);
+    }
   }
   if (errors.length > 0) return { valid: false, errors, warnings };
 
-  const parsed = GraphSchema.safeParse(g);
+  const parsed = (alreadyPublished ? PublishedGraphSchema : GraphSchema).safeParse(g);
   if (!parsed.success) {
     return {
       valid:  false,
@@ -85,6 +97,30 @@ export async function validateGraph(graph, tenantId) {
     if (node.true_node)      ids.push(node.true_node);
     if (node.false_node)     ids.push(node.false_node);
     return ids.filter(Boolean);
+  }
+
+  // 2a-bis. Channel-variable expansion is for variables only. "${name}" is a variable,
+  // but "${api args}" runs an API command when the telephony engine expands the value,
+  // and flows are written by tenant users. Every string in a node is checked, because
+  // which fields are expanded depends on the node handler.
+  const unsafeExpansion = (value, path) => {
+    if (typeof value === 'string') {
+      if (API_EXPANSION_RE.test(value)) return path;
+      return null;
+    }
+    if (value && typeof value === 'object') {
+      for (const [k, v] of Object.entries(value)) {
+        const hit = unsafeExpansion(v, path ? `${path}.${k}` : k);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  // The raw graph, not the parsed one: parsing drops unknown fields, but the raw JSON is stored.
+  for (const [nid, node] of Object.entries(g.nodes)) {
+    const field = unsafeExpansion(node, '');
+    if (field && alreadyPublished) warnings.push(`node ${nid}.${field}: only plain variables like \${name} are allowed here (already published: deployed as before; republishing refuses it)`);
+    else if (field) errors.push(`node ${nid}.${field}: only plain variables like \${name} are allowed here`);
   }
 
   // 2a. Dangling references
@@ -217,6 +253,75 @@ export async function validateGraph(graph, tenantId) {
       }
     }
 
+    // Gather DTMF: warn ONLY when a reachable exit's real fallback chain
+    // genuinely bottoms out at nil (a silent hangup) — never merely because an
+    // optional reserved key is unset while _default (or another chain link)
+    // still catches it. Chains are traced from exec_gather in registry.js.
+    if (node.type === 'gather') {
+      const br  = node.branches || {};
+      const has = k => !!br[k];
+      const unguarded = [];
+
+      if (node.max_attempts !== undefined && node.max_attempts !== null) {
+        // ── Configurable model ──
+        // Exhaustion route (registry.js:414): max_attempts_exceeded → timeout → _default
+        if (!has('max_attempts_exceeded') && !has('timeout') && !has('_default')) {
+          unguarded.push('attempts-exhausted');
+        }
+        // A reason that does NOT retry routes immediately (registry.js:400):
+        //   <reason> → _default → timeout → invalid
+        // Only off-retry reasons are reachable as an immediate exit; retrying
+        // reasons fall through to the exhaustion route checked above.
+        // Retry defaults mirror the Lua: no_input=on, invalid_length=on, invalid_option=off.
+        const retryOff = (v, def) => (v === undefined || v === null)
+          ? !def                                   // unset → use default
+          : !(v === true || v === 'yes');          // explicit value
+        const reasons = [
+          ['no_input',       retryOff(node.retry_on_no_input, true)],
+          ['invalid_length', retryOff(node.retry_on_invalid_length, true)],
+          ['invalid_option', retryOff(node.retry_on_invalid_option, false)],
+        ];
+        for (const [reason, off] of reasons) {
+          if (off && !has(reason) && !has('_default') && !has('timeout') && !has('invalid')) {
+            unguarded.push(reason);
+          }
+        }
+      } else {
+        // ── Legacy model ──
+        // No-input route (registry.js:311): timeout → _default
+        if (!has('timeout') && !has('_default')) unguarded.push('no-input');
+        // Unmapped complete entry (registry.js:314): _default → invalid
+        if (!has('_default') && !has('invalid')) unguarded.push('unmatched-input');
+      }
+
+      if (unguarded.length > 0) {
+        warnings.push(
+          `Node "${nid}" (Gather DTMF): no catch-all for ${unguarded.join(', ')} — a caller reaching ` +
+          `${unguarded.length > 1 ? 'these outcomes' : 'this outcome'} will be silently disconnected. ` +
+          `Wire a "_default" branch (covers all exits), or the specific ${unguarded.join(' / ')} branch.`
+        );
+      }
+    }
+
+    // REST API: same predicate as gather — warn only when an outcome's real
+    // fallback chain (outcome → _default) bottoms out at nil (silent hangup),
+    // not merely because an individual outcome key is unset while _default exists.
+    if (node.type === 'rest_api') {
+      const br  = node.branches || {};
+      const has = k => !!br[k];
+      const unguarded = [];
+      for (const outcome of ['success', 'http_error', 'timeout', 'invalid_response']) {
+        if (!has(outcome) && !has('_default')) unguarded.push(outcome);
+      }
+      if (unguarded.length > 0) {
+        warnings.push(
+          `Node "${nid}" (REST API): no catch-all for ${unguarded.join(', ')} — a call reaching ` +
+          `${unguarded.length > 1 ? 'these outcomes' : 'this outcome'} will be silently disconnected. ` +
+          `Wire a "_default" branch (covers all outcomes), or the specific ${unguarded.join(' / ')} branch.`
+        );
+      }
+    }
+
   }
 
   // Mixed ERS node types — legacy ers + ers_ring_all in same flow is confusing.
@@ -258,6 +363,8 @@ export async function validateGraph(graph, tenantId) {
   const audioFileIds = [...audioIdToNode.keys()];
 
   const checks = [];
+  const dependencyErrors = [];
+  const depError = (msg) => { errors.push(msg); dependencyErrors.push(msg); };
 
   if (ensIds.length > 0) {
     checks.push(
@@ -325,11 +432,42 @@ export async function validateGraph(graph, tenantId) {
     );
   }
 
+  // ── Pass 2f: /media/ path shape ───────────────────────────────────────────
+  // Every string value starting with "/media/" names a file in the ENRS sound
+  // directory; its path must be well-formed (no traversal). References to
+  // soft-deleted library media are rejected by the publish transaction's media
+  // guard (409 MEDIA_DELETED), not here.
+  const mediaRefs = [];   // { nid, field, uri }
+  const walk = (nid, v, field) => {
+    if (typeof v === 'string') { if (v.startsWith('/media/')) mediaRefs.push({ nid, field, uri: v }); return; }
+    if (Array.isArray(v)) { v.forEach((x, i) => walk(nid, x, `${field}[${i}]`)); return; }
+    if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(nid, x, field ? `${field}.${k}` : k);
+  };
+  for (const [nid, node] of Object.entries(nodes)) {
+    if (!node) continue;
+    // A play node with a dynamic (session-variable) source never uses audio_url at
+    // runtime (exec_play), and the editor only hides that field — it keeps the
+    // node's '/media/' default. That bare placeholder is not a media reference.
+    // Static play nodes, and any other value, are still checked.
+    const unusedPlaceholder = node.type === 'play' && node.audio_source_type === 'variable' && node.audio_url === '/media/';
+    walk(nid, unusedPlaceholder ? { ...node, audio_url: undefined } : node, '');
+  }
+  for (const ref of mediaRefs) {
+    const segs = ref.uri.slice('/media/'.length).split('/');
+    // eslint-disable-next-line no-control-regex
+    if (segs.some((s) => s === '' || s === '.' || s === '..' || /[\\\x00-\x1f]/.test(s))) {
+      depError(`node ${ref.nid}: ${ref.field} "${ref.uri}" is not a valid /media/ path`);
+    }
+  }
+
   await Promise.all(checks);
 
   return {
     valid:    errors.length === 0,
     errors,
+    // Subset of `errors` produced by publish-only checks (/media/ path shape).
+    // Draft saves skip these — they are structural-only.
+    dependencyErrors,
     warnings,
     stats: {
       node_count:  Object.keys(nodes).length,

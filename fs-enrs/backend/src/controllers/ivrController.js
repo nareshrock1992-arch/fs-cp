@@ -1,7 +1,8 @@
 import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { validateGraph } from '../utils/ivrGraphValidator.js';
-import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
+import { guardMediaReferences, mediaGuardErrorResponse, MediaLockError } from '../services/mediaDependencyService.js';
+import { effectiveTenantId, resolveCreateTenant } from '../middleware/tenantScope.js';
 import { publicNodeTypes } from '../nodeTypes/registry.js';
 import {
   CreateFlowSchema,
@@ -21,9 +22,16 @@ export const getNodeTypes = asyncHandler(async (req, res) => {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
+// Config/media references in a flow are checked against the tenant that OWNS the flow,
+// not the caller: a SUPER_ADMIN editing tenant 1's flow is validated against tenant 1.
+// For a non-SUPER_ADMIN the two are always equal (fetchFlow is scoped to their tenant).
+// Legacy flows without a tenant keep the previous behaviour (the caller's scope).
+export const flowTenantId = (flow, req) => flow.tenant_id ?? effectiveTenantId(req);
+
 async function fetchFlow(flowUuid, tenantId) {
   const { rows } = await query(
     `SELECT f.*,
+       md5(f.graph::text) AS draft_hash,
        u1.email AS created_by_email,
        u2.email AS updated_by_email
      FROM ivr_flows f
@@ -115,7 +123,9 @@ export const createFlow = asyncHandler(async (req, res) => {
   }
 
   const { name, description, organization_id } = parsed.data;
-  const tenantId = requireTenantForWrite(req);
+  // SUPER_ADMIN: the selected tenant must exist and be active. Any role: the
+  // organization (if given) must belong to the flow's tenant.
+  const tenantId = await resolveCreateTenant(req, query, organization_id || null);
 
   const emptyGraph = JSON.stringify({ entry_node_id: '', nodes: {} });
 
@@ -145,6 +155,62 @@ export const getFlowById = asyncHandler(async (req, res) => {
 
 // ── PUT /ivr/flows/:uuid ──────────────────────────────────────────────────────
 
+// Draft conflict check (KF-26 follow-up). A builder tab saves its whole in-memory
+// draft; without this, a tab left open could silently overwrite a newer draft.
+// The fingerprint is md5 of the stored jsonb (canonical text), not updated_at,
+// because publish/deploy also touch updated_at without changing the draft.
+// Locks the row so a concurrent save cannot slip in between check and update.
+// Lock order (KF-28): callers take the media filename locks BEFORE this row lock
+// (global order, mediaDependencyService.js) — never the other way round.
+//
+// Replay (KF-29): if the stored draft is exactly the graph being saved now (md5
+// of `incomingGraphJson` cast to jsonb — the same way the UPDATE stores it), the
+// client's previous save committed but its reply was lost. Not a conflict:
+// nothing would be overwritten.
+function draftConflictError(cur) {
+  const err = new Error('DRAFT_CONFLICT');
+  err.draftConflict = {
+    error: 'DRAFT_CONFLICT',
+    message: 'This draft was changed in another window or by another user since you opened it. '
+           + 'Your latest changes here are NOT saved. Reload the latest draft to continue.',
+    updated_at: cur.updated_at,
+    updated_by_email: cur.updated_by_email || null,
+  };
+  return err;
+}
+
+function flowGoneError() {
+  const err = new Error('FLOW_NOT_FOUND');
+  err.flowGone = true;
+  return err;
+}
+
+async function assertDraftUnchanged(tq, flowId, expectedHash, incomingGraphJson = null) {
+  const { rows: [cur] } = await tq(
+    `SELECT md5(f.graph::text) AS draft_hash,
+            md5($2::jsonb::text) AS incoming_hash,
+            f.updated_at, u.email AS updated_by_email
+       FROM ivr_flows f
+       LEFT JOIN users u ON u.id = f.updated_by
+      WHERE f.id = $1 AND f.deleted_at IS NULL
+      FOR UPDATE OF f`,
+    [flowId, incomingGraphJson]
+  );
+  if (!cur) throw flowGoneError();                                          // soft-deleted meanwhile
+  if (cur.draft_hash === expectedHash) return;
+  if (cur.incoming_hash && cur.draft_hash === cur.incoming_hash) return;   // replay, not a conflict
+  throw draftConflictError(cur);
+}
+
+// Deadlock / serialization failure: transient, the transaction was rolled back
+// and nothing was written — the client may retry. Never echo the SQL error text.
+const DB_RETRY_CODES = new Set(['40P01', '40001']);
+function dbRetryResponse(err) {
+  return DB_RETRY_CODES.has(err?.code)
+    ? { status: 503, body: { error: 'DB_RETRY', message: 'The server was busy. Please try again.' } }
+    : null;
+}
+
 export const updateFlow = asyncHandler(async (req, res) => {
   const parsed = UpdateFlowSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -154,7 +220,7 @@ export const updateFlow = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
-  const { name, description, graph, is_test_flow } = parsed.data;
+  const { name, description, graph, is_test_flow, expected_draft_hash } = parsed.data;
 
   // Structural-only validation on save (skip on empty canvas; DB ID checks run only on publish)
   if (graph && Object.keys(graph.nodes || {}).length > 0) {
@@ -162,8 +228,9 @@ export const updateFlow = asyncHandler(async (req, res) => {
     // An empty graph (nodes:{}) is accepted — it represents a cleared canvas draft.
     const fullCheck = GraphSchema.safeParse(graph);
     if (fullCheck.success) {
-      const result = await validateGraph(graph, effectiveTenantId(req));
-      const structural = (result.errors || []).filter(e => !e.includes('not found') && !e.includes('wrong tenant'));
+      const result = await validateGraph(graph, flowTenantId(flow, req));
+      const dependency = new Set(result.dependencyErrors || []);   // publish-only gates
+      const structural = (result.errors || []).filter(e => !dependency.has(e) && !e.includes('not found') && !e.includes('wrong tenant'));
       if (structural.length > 0) {
         return res.status(400).json({ error: 'Graph structure invalid', errors: structural });
       }
@@ -189,18 +256,38 @@ export const updateFlow = asyncHandler(async (req, res) => {
   if (name !== undefined)         { params.push(name);                          sets.push(`name = $${params.length}`); }
   if (description !== undefined)  { params.push(description);                   sets.push(`description = $${params.length}`); }
   if (is_test_flow !== undefined) { params.push(is_test_flow);                  sets.push(`is_test_flow = $${params.length}`); }
+  // Persist the graph as-is — _layout (node positions) and _viewport (pan/zoom)
+  // are canvas state needed to restore the designer view on re-open. The same
+  // JSON text feeds the replay check, so both hash exactly what gets stored.
+  const graphJson = graph !== undefined ? JSON.stringify(graph) : null;
   if (graph !== undefined) {
-    // Persist the graph as-is — _layout (node positions) and _viewport (pan/zoom)
-    // are canvas state needed to restore the designer view on re-open.
-    params.push(JSON.stringify(graph));
+    params.push(graphJson);
     sets.push(`graph = $${params.length}`);
   }
 
   params.push(flow.id);
-  const { rows: [updated] } = await query(
-    `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
-    params
-  );
+  const updateSql = `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length} AND deleted_at IS NULL
+                     RETURNING *, md5(graph::text) AS draft_hash`;
+  let updated;
+  try {
+    // One transaction, global lock order (KF-28): shared media filename locks
+    // first (409 on deleted library media), THEN the flow row lock of the draft
+    // conflict check, THEN the UPDATE — check and write stay atomic.
+    ({ rows: [updated] } = (graph !== undefined || expected_draft_hash !== undefined)
+      ? await withTransaction(async (tq) => {
+          if (graph !== undefined) await guardMediaReferences(tq, graph);
+          if (expected_draft_hash !== undefined) await assertDraftUnchanged(tq, flow.id, expected_draft_hash, graphJson);
+          return tq(updateSql, params);
+        })
+      : await query(updateSql, params));
+  } catch (err) {
+    if (err?.draftConflict) return res.status(409).json(err.draftConflict);
+    if (err?.flowGone) return res.status(404).json({ error: 'Flow not found' });
+    const mapped = mediaGuardErrorResponse(err) || dbRetryResponse(err);
+    if (mapped) return res.status(mapped.status).json(mapped.body);
+    throw err;
+  }
+  if (!updated) return res.status(404).json({ error: 'Flow not found' });   // soft-deleted meanwhile
 
   res.json({ flow: updated });
 });
@@ -233,7 +320,7 @@ export const validateFlow = asyncHandler(async (req, res) => {
 
   // Allow validating a candidate graph without saving it
   const graphToCheck = req.body?.graph ?? flow.graph;
-  const result = await validateGraph(graphToCheck, effectiveTenantId(req));
+  const result = await validateGraph(graphToCheck, flowTenantId(flow, req));
 
   res.json(result);
 });
@@ -249,8 +336,16 @@ export const publishFlow = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
+  // KF-31: a tab that sends its draft fingerprint publishes only the draft it
+  // shows. Early answer here (a stale tab gets 409, not the validation errors of
+  // someone else's draft); the authoritative check runs under the row lock below.
+  const expectedHash = parsed.data.expected_draft_hash;
+  if (expectedHash !== undefined && flow.draft_hash !== expectedHash) {
+    return res.status(409).json(draftConflictError(flow).draftConflict);
+  }
+
   // Full validation (all DB checks) must pass before publish
-  const result = await validateGraph(flow.graph, effectiveTenantId(req));
+  const result = await validateGraph(flow.graph, flowTenantId(flow, req));
   if (!result.valid) {
     return res.status(400).json({
       error:    'Graph validation failed — fix errors before publishing',
@@ -259,7 +354,23 @@ export const publishFlow = asyncHandler(async (req, res) => {
     });
   }
 
-  const { rows: [version] } = await withTransaction(async tq => {
+  let version;
+  try {
+  ({ rows: [version] } = await withTransaction(async tq => {
+    // Shared media locks FIRST (global order), then the flow row. The graph we
+    // validated must be the graph we publish: if it changed meanwhile, retry.
+    await guardMediaReferences(tq, flow.graph);
+    const { rows: [locked] } = await tq(
+      `SELECT f.graph, md5(f.graph::text) AS draft_hash, f.updated_at, u.email AS updated_by_email
+         FROM ivr_flows f
+         LEFT JOIN users u ON u.id = f.updated_by
+        WHERE f.id = $1 AND f.deleted_at IS NULL
+        FOR UPDATE OF f`,
+      [flow.id]
+    );
+    if (!locked) throw flowGoneError();                                       // soft-deleted meanwhile
+    if (expectedHash !== undefined && locked && locked.draft_hash !== expectedHash) throw draftConflictError(locked);
+    if (JSON.stringify(locked?.graph) !== JSON.stringify(flow.graph)) throw new MediaLockError('MEDIA_CHANGED', null);
     const { rows: [{ next_ver }] } = await tq(
       `SELECT COALESCE(MAX(version_number), 0) + 1 AS next_ver
        FROM ivr_flow_versions WHERE ivr_flow_id = $1`,
@@ -273,7 +384,14 @@ export const publishFlow = asyncHandler(async (req, res) => {
          (SELECT email FROM users WHERE id = $4) AS published_by_email`,
       [flow.id, next_ver, JSON.stringify(flow.graph), req.user.id, parsed.data.change_notes || null]
     );
-  });
+  }));
+  } catch (err) {
+    if (err?.draftConflict) return res.status(409).json(err.draftConflict);
+    if (err?.flowGone) return res.status(404).json({ error: 'Flow not found' });
+    const mapped = mediaGuardErrorResponse(err) || dbRetryResponse(err);
+    if (mapped) return res.status(mapped.status).json(mapped.body);
+    throw err;
+  }
 
   res.status(201).json({ version: { ...version, warnings: result.warnings } });
 });
@@ -329,11 +447,13 @@ export const bindNumber = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
-  const tenantId = effectiveTenantId(req);
+  // The number must belong to the FLOW's tenant, not the caller's scope: a SUPER_ADMIN
+  // under "All Tenants" has no caller tenant, and must never bind one tenant's IVR to
+  // another tenant's number. For every other role the two are equal (fetchFlow above).
   const { rows: [num] } = await query(
     `SELECT id, number, type FROM emergency_numbers
-     WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
-    [parsed.data.emergency_number_id, tenantId]
+     WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL`,
+    [parsed.data.emergency_number_id, flow.tenant_id]
   );
   if (!num) return res.status(404).json({ error: 'Emergency number not found' });
 
@@ -356,12 +476,12 @@ export const unbindNumber = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
-  const tenantId = effectiveTenantId(req);
+  // Scoped to the FLOW's tenant (see bindNumber).
   const { rows: [num] } = await query(
     `UPDATE emergency_numbers SET ivr_flow_id = NULL
-     WHERE id = $1 AND ivr_flow_id = $2 AND ($3::int IS NULL OR tenant_id = $3)
+     WHERE id = $1 AND ivr_flow_id = $2 AND tenant_id IS NOT DISTINCT FROM $3
      RETURNING id, number`,
-    [parsed.data.emergency_number_id, flow.id, tenantId]
+    [parsed.data.emergency_number_id, flow.id, flow.tenant_id]
   );
 
   if (!num) return res.status(404).json({ error: 'Number not bound to this flow' });

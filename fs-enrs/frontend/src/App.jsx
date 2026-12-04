@@ -25,6 +25,7 @@ import ErsReport           from './pages/reports/ErsReport.jsx';
 import EnsReport           from './pages/reports/EnsReport.jsx';
 import SettingsPage        from './pages/settings/SettingsPage.jsx';
 import TelephonyGateways   from './pages/settings/TelephonyGateways.jsx';
+import PhoneRegistrations from './pages/settings/PhoneRegistrations.jsx';
 import SysVarsPage         from './pages/settings/SysVarsPage.jsx';
 import SwitchCorePage      from './pages/settings/SwitchCorePage.jsx';
 import EventSocketPage     from './pages/settings/EventSocketPage.jsx';
@@ -43,6 +44,7 @@ import ServiceRegistry     from './pages/services/ServiceRegistry.jsx';
 import CampaignDashboard   from './pages/ens/CampaignDashboard.jsx';
 import ErrorBoundary        from './components/ui/ErrorBoundary.jsx';
 import TenantList          from './pages/admin/TenantList.jsx';
+import AuditLog            from './pages/admin/AuditLog.jsx';
 
 function RequireAuth({ children }) {
   const token = useAuthStore(s => s.token);
@@ -120,11 +122,13 @@ export default function App() {
         {/* Admin-only */}
         <Route path="users"    element={<RequireAdmin><UserList /></RequireAdmin>} />
         <Route path="tenants"  element={<RequireSuperAdmin><TenantList /></RequireSuperAdmin>} />
+        <Route path="audit"    element={<RequireSuperAdmin><AuditLog /></RequireSuperAdmin>} />
         <Route path="settings" element={<RequireAdmin><SettingsPage /></RequireAdmin>} />
         <Route path="settings/gateways" element={<RequireAdmin><TelephonyGateways /></RequireAdmin>} />
+        <Route path="settings/phone-registrations" element={<RequireAdmin><PhoneRegistrations /></RequireAdmin>} />
 
         {/* Platform Configuration Center (Phase 7) */}
-        <Route path="config" element={<RequireAdmin><ConfigCenter /></RequireAdmin>}>
+        <Route path="config" element={<RequireSuperAdmin><ConfigCenter /></RequireSuperAdmin>}>
           <Route index element={<ConfigDashboard />} />
           <Route path="vars"         element={<SysVarsPage />} />
           <Route path="switch"       element={<SwitchCorePage />} />
