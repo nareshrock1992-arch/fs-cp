@@ -1,17 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import { UserRound, ListOrdered, History, AlertOctagon } from 'lucide-react';
-import { api } from '../api/client.js';
-import { Badge } from '../ui/primitives.jsx';
-import { digits } from '../interactions/correlate.js';
-import { formatClock, formatDuration, useElapsed } from './format.js';
+import React from 'react';
+import { UserRound, ListOrdered, AlertOctagon } from 'lucide-react';
+import { formatDuration, useElapsed } from './format.js';
 
 const H2 = 'flex items-center gap-2 text-[0.8125rem] font-semibold text-ink';
 const ROW = 'flex items-baseline justify-between gap-3 text-xs';
 
 /**
- * CustomerPanel — real data only: number, caller name, queue, direction, interaction id,
- * and this agent's previous calls with the number (GET /agent-desk/call-history?search=).
- * No CRM, email, account, notes or dispositions are shown because none exist.
+ * CustomerPanel — real data only: number, caller name, queue, direction, interaction id.
+ * Earlier calls from the number (all agents, outcome + note) are in the Caller history card
+ * (M8 part 2, callerHistory/CallerHistoryCard.jsx). No CRM is connected.
  */
 export function CustomerPanel({ interaction }) {
   const number = interaction?.number;
@@ -19,18 +16,6 @@ export function CustomerPanel({ interaction }) {
   const dialled = interaction?.dnis || (interaction?.direction === 'outbound' ? interaction?.number : undefined);
   const live = interaction?.status === 'connected' || interaction?.status === 'held';
   const talk = useElapsed(live ? (interaction?.answeredAt || interaction?.startedAt) : null);
-  const key = digits(number);
-  const [history, setHistory] = useState({ key: null, rows: [], loading: false, error: null });
-
-  useEffect(() => {
-    if (!key || key.length < 3) { setHistory({ key: null, rows: [], loading: false, error: null }); return undefined; }
-    let live = true;
-    setHistory({ key, rows: [], loading: true, error: null });
-    api.callHistory({ search: key, limit: 6 }) // +1: the current call is filtered out below
-      .then((r) => live && setHistory({ key, rows: r?.data || [], loading: false, error: null }))
-      .catch((e) => live && setHistory({ key, rows: [], loading: false, error: e.message }));
-    return () => { live = false; };
-  }, [key]);
 
   return (
     <section aria-label="Customer" className="p-4 space-y-3 border-b border-panel-border">
@@ -51,42 +36,9 @@ export function CustomerPanel({ interaction }) {
             )}
           </dl>
           <p className="text-[0.6875rem] text-ink-faint">No CRM is connected; only call data is shown.</p>
-
-          <div className="pt-1">
-            <p className="flex items-center gap-1.5 text-[0.6875rem] font-semibold uppercase tracking-wide text-ink-faint mb-1.5">
-              <History size={12} /> Your previous calls with this number
-            </p>
-            <PreviousSummary rows={history.loading ? [] : history.rows.filter((c) => c.call_uuid !== interaction.callUuid)} />
-            {history.loading && <p className="text-xs text-ink-dim">Loading…</p>}
-            {history.error && <p className="text-xs text-status-error">Could not load history: {history.error}</p>}
-            {!history.loading && !history.error && history.rows.every((c) => c.call_uuid === interaction.callUuid) && (
-              <p className="text-xs text-ink-dim">{key && key.length >= 3 ? 'No previous queue calls with this number.' : 'Number not available.'}</p>
-            )}
-            <ul className="space-y-1">
-              {history.rows.filter((c) => c.call_uuid !== interaction.callUuid).map((c) => (
-                <li key={c.call_uuid} className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-ink-dim">{formatClock(c.start_time || c.agent_answer_time)}</span>
-                  <span className="text-ink-dim truncate">{c.queue_name || ''}</span>
-                  {c.missed ? <Badge tone="error">Missed</Badge>
-                    : <span className="font-mono text-ink">{formatDuration(c.agent_talk_seconds ?? c.talk_seconds ?? 0)}</span>}
-                </li>
-              ))}
-            </ul>
-          </div>
         </>
       )}
     </section>
-  );
-}
-
-/** "3 recent · 1 missed" above the previous-call list (hidden when there are none). */
-function PreviousSummary({ rows }) {
-  if (rows.length === 0) return null;
-  const missed = rows.filter((c) => c.missed).length;
-  return (
-    <p aria-label="Previous calls summary" className="text-xs text-ink mb-1">
-      {rows.length} recent{missed > 0 && <span className="text-status-error"> · {missed} missed</span>}
-    </p>
   );
 }
 

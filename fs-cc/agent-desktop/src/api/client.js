@@ -68,6 +68,8 @@ export const api = {
   eslStatus:   ()              => request('GET',  '/agent-desk/esl-status'),
   // Colleagues directory with live presence (M8): { colleagues: [{ agent_id, full_name, extension, presence }] }
   colleagues:  ()              => request('GET',  '/agent-desk/colleagues'),
+  // Caller history (M8 part 2): { calls_30d, calls: [{ started_at, queue, agent, talk_seconds, answered, outcome, notes }] }
+  callerHistory: (number)      => request('GET',  `/agent-desk/caller-history${qs({ number })}`),
   // Browser phone (CP3): single-use SIP relay ticket. Never stored anywhere.
   webrtcTicket: (kind = 'connect') => request('POST', '/agent-desk/webrtc/ticket', { kind }),
 

@@ -70,7 +70,10 @@ export function ticketHint(ticket) {
  * Per-agent request limiter for the ticket endpoint: max `max` requests per
  * sliding `windowMs` (default 10 per minute). Counts every request.
  */
-export function createAgentRateLimiter({ max = 10, windowMs = 60_000, now = Date.now } = {}) {
+export function createAgentRateLimiter({
+  max = 10, windowMs = 60_000, now = Date.now,
+  message = 'Too many phone connection requests. Try again shortly.',
+} = {}) {
   const hits = new Map(); // agentId -> timestamps
   return function limit(req, res, next) {
     const key = req.agentId || 'unknown';
@@ -80,7 +83,7 @@ export function createAgentRateLimiter({ max = 10, windowMs = 60_000, now = Date
       hits.set(key, list);
       const retryAfter = Math.max(1, Math.ceil((list[0] + windowMs - now()) / 1000));
       res.set?.('Retry-After', String(retryAfter));
-      return res.status(429).json({ error: 'Too many phone connection requests. Try again shortly.', code: 'RATE_LIMITED' });
+      return res.status(429).json({ error: message, code: 'RATE_LIMITED' });
     }
     list.push(now());
     hits.set(key, list);

@@ -110,21 +110,16 @@ describe('context panels', () => {
     expect(host.textContent).toContain('Not reachable');
   });
 
-  it('customer panel: real fields incl. dialled number and live duration; previous calls exclude the current call', async () => {
-    callHistory.mockResolvedValue({ data: [
-      { call_uuid: 'now', start_time: '2026-11-08T10:30:00Z', queue_name: 'Sales', agent_talk_seconds: 0 },
-      { call_uuid: 'a', start_time: '2026-11-01T10:00:00Z', queue_name: 'Sales', agent_talk_seconds: 75 },
-    ] });
+  it('customer panel: real fields incl. dialled number and live duration (earlier calls moved to Caller history)', async () => {
     await act(async () => render(createElement(CustomerPanel, { interaction: {
       number: '0501234567', name: 'John', direction: 'inbound', queue: 'Sales', dnis: '8001', callUuid: 'now',
       status: 'connected', answeredAt: Date.now() - 42_000,
     } })));
-    expect(callHistory).toHaveBeenCalledWith({ search: '501234567', limit: 6 });
+    expect(callHistory).not.toHaveBeenCalled();
     expect(host.textContent).toContain('John');
     expect(host.textContent).toContain('8001');
     expect(q('[aria-label="Customer call duration"]').textContent).toMatch(/^00:4[2-6]$/);
-    expect(host.textContent).toContain('01:15');
-    expect(host.querySelectorAll('li')).toHaveLength(1);
+    expect(host.querySelectorAll('li')).toHaveLength(0);
     expect(host.textContent).toContain('No CRM is connected');
   });
 
