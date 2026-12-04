@@ -75,7 +75,7 @@ set_v() { V["$1"]="$2"; ORDER+=("$1"); }
 
 # ── 1. Server address ────────────────────────────────────────────────────────
 head1 "1/7  Server address"
-DETECTED_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+DETECTED_IP="$( { hostname -I 2>/dev/null || true; } | awk '{print $1}')"
 while true; do
   ask "The server's IP address (agents' PCs must reach it)" "${DETECTED_IP}"
   [[ "${REPLY_VALUE}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && break
@@ -136,7 +136,7 @@ for d in FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_LOG_DIR; do
   [[ -d "${V[$d]}" ]] || warn "${d} folder ${V[$d]} does not exist yet (prepare-directories.sh will create it)."
 done
 
-FS_USER="$(ps -o user= -C freeswitch 2>/dev/null | head -1 | tr -d ' ')"
+FS_USER="$( { ps -o user= -C freeswitch 2>/dev/null || true; } | head -1 | tr -d ' ')"
 if [[ -z "${FS_USER}" ]]; then
   warn "FreeSWITCH is not running, so its user is unknown."
   ask "User FreeSWITCH runs as (root or freeswitch)" "freeswitch"; FS_USER="${REPLY_VALUE}"
@@ -153,7 +153,7 @@ fi
 set_v FS_ESL_PASSWORD "$(hex 24)"
 
 GW_LIST=""
-if command -v fs_cli >/dev/null 2>&1; then GW_LIST="$(fs_cli -x 'sofia status gateway' 2>/dev/null | awk 'NR>2 && $1 ~ /::/ {split($1,a,"::"); print a[2]}' | tr '\n' ' ')"; fi
+if command -v fs_cli >/dev/null 2>&1; then GW_LIST="$( { fs_cli -x 'sofia status gateway' 2>/dev/null || true; } | awk 'NR>2 && $1 ~ /::/ {split($1,a,"::"); print a[2]}' | tr '\n' ' ')"; fi
 [[ -n "${GW_LIST}" ]] && echo "    SIP trunks (gateways) FreeSWITCH knows: ${GW_LIST}"
 ask "Name of the SIP trunk (gateway) used for outbound emergency calls" "${GW_LIST%% *}"
 [[ -n "${REPLY_VALUE}" ]] || REPLY_VALUE="default"

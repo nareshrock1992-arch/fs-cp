@@ -39,9 +39,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env}"
 
 # Load FS_* / FS_GID from the deploy .env unless already provided in the env.
+# Read ONLY the three values this script needs (never run .env as shell code: a value
+# such as FS_TTS_ENGINE=flite|kal is valid for Docker Compose but not for the shell).
+env_get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$//; s/^"(.*)"$/\1/'; }
 if [ -f "$ENV_FILE" ]; then
-  # shellcheck disable=SC1090
-  set -a; . "$ENV_FILE"; set +a
+  for _k in FS_GID FS_SOUND_DIR FS_RECORDING_DIR; do
+    if [ -z "${!_k:-}" ]; then _v="$(env_get "$_k" || true)"; [ -n "$_v" ] && export "$_k=$_v"; fi
+  done
 fi
 
 err()  { printf '\033[31m[provision] ERROR: %s\033[0m\n' "$1" >&2; }

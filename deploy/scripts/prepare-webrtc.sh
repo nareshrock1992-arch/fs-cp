@@ -91,7 +91,7 @@ ok "Relay trusts ${WHAT}: ${CA_DEST}"
 PROFILE="$(env_get FS_SIP_PROFILE_DIR)"; PROFILE="${PROFILE:-${CONF}/sip_profiles}/internal.xml"
 if [[ -f "${PROFILE}" ]]; then
   for p in wss-binding apply-candidate-acl; do
-    line="$(grep -E "<param[[:space:]]+name=\"${p}\"" "${PROFILE}" | grep -v '<!--' | head -1 | sed -E 's/^[[:space:]]+//')"
+    line="$( { grep -E "<param[[:space:]]+name=\"${p}\"" "${PROFILE}" || true; } | { grep -v '<!--' || true; } | head -1 | sed -E 's/^[[:space:]]+//')"
     if [[ -n "${line}" ]]; then ok "internal.xml: ${line}"; else warn "internal.xml has no active '${p}' line — add it (guide, browser phone step)."; fi
   done
 else
