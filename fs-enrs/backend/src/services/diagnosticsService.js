@@ -19,6 +19,13 @@ import { execSync } from 'child_process';
 import { fsPathService } from './freeSwitchPathService.js';
 import { eslCommand, eslStatus } from './eslService.js';
 import { query } from '../db/pool.js';
+import { classifyFile, readOnlyError } from '../../platform/configuration/ownership/ownership.js';
+import { auditLogger } from '../../platform/configuration/audit/AuditLogger.js';
+
+// R1 A3 (KF-18): the Diagnostics "disable legacy extension" change is recorded in the same config_audit_log as
+// Config Center deploys. The table allows only read|preview|deploy|rollback (no migration in R1), so the attempt is
+// stored as action "deploy" with this provider id and the operation named in deploy_meta.
+export const DIAGNOSTICS_AUDIT_PROVIDER = 'diagnostics:disable-legacy-extension';
 
 // ── Status helpers ────────────────────────────────────────────────────────────
 
@@ -32,16 +39,16 @@ async function checkEsl() {
   const st = eslStatus();
   if (!st.connected) {
     return fail(
-      'ESL Connectivity',
-      `Not connected to FreeSWITCH ESL at ${st.host}:${st.port}`,
-      'Verify FreeSWITCH is running and ESL password in .env matches event_socket.conf.xml'
+      'Engine Connectivity',
+      `Not connected to the SIPCommunication engine at ${st.host}:${st.port}`,
+      'Verify the SIPCommunication engine is running and ESL_PASSWORD in .env matches the engine event socket password'
     );
   }
   try {
     const res = await eslCommand('status');
-    return pass('ESL Connectivity', `Connected to ${st.host}:${st.port} — ${(res || '').split('\n')[0]}`);
+    return pass('Engine Connectivity', `Connected to ${st.host}:${st.port} — ${(res || '').split('\n')[0]}`);
   } catch (e) {
-    return warn('ESL Connectivity', `Connected but command failed: ${e.message}`);
+    return warn('Engine Connectivity', `Connected but command failed: ${e.message}`);
   }
 }
 
@@ -120,15 +127,15 @@ async function checkFsGlobalVars() {
     if (!actual) {
       results.push(warn(
         `FS Path: ${fsVar}`,
-        `Configured: ${configured} | FreeSWITCH actual: unknown (ESL not available)`,
-        'Connect ESL to compare paths, or set env var: ' + envVar
+        `Configured: ${configured} | Engine actual: unknown (engine not connected)`,
+        'Connect the engine to compare paths, or set env var: ' + envVar
       ));
     } else if (actual === configured) {
       results.push(pass(`FS Path: ${fsVar}`, `MATCH — ${configured}`));
     } else {
       results.push(fail(
         `FS Path: ${fsVar}`,
-        `MISMATCH — Configured: ${configured} | FreeSWITCH actual: ${actual}`,
+        `MISMATCH — Configured: ${configured} | Engine actual: ${actual}`,
         `Update ${envVar}="${actual}" in your .env file`
       ));
     }
@@ -152,7 +159,7 @@ async function checkAudioCount() {
     return warn(
       'ENRS Audio Directory',
       `${fsPathService.getEnrsSoundDir()} does not exist yet`,
-      'Upload audio files via Audio Library and deploy them to FreeSWITCH'
+      'Upload audio files via Audio Library and deploy them to SIPCommunication'
     );
   }
 }
@@ -295,7 +302,8 @@ async function checkDialplanConflicts(targetDir) {
 // conflict from the Diagnostics UI without touching a shell. Reversible —
 // the block is wrapped, not removed.
 
-export async function disableLegacyExtension(targetDir, file, extensionName) {
+export async function disableLegacyExtension(targetDir, file, extensionName, actor = {}) {
+  const started = Date.now();
   const safeFile = path.basename(file); // never allow path traversal out of targetDir
   const filePath = path.posix.join(targetDir, safeFile);
 
@@ -311,6 +319,28 @@ export async function disableLegacyExtension(targetDir, file, extensionName) {
     throw Object.assign(new Error(`Extension "${extensionName}" in ${safeFile} is already disabled`), { status: 409 });
   }
 
+  // R1 T5 (W4): never edit a file FS-ENRS does not manage. This one-click fix commented out entries directly in
+  // customer files without backup or version; customer, sample and legacy files are now view-only. Controlled,
+  // reversible remediation is planned for R3.
+  const ownership = classifyFile(filePath, content);
+  const audit = (status, error = null) => auditLogger.log({
+    tenantId:   actor.tenantId ?? null,
+    userId:     actor.userId ?? null,
+    providerId: DIAGNOSTICS_AUDIT_PROVIDER,
+    action:     'deploy',
+    filePath,
+    status,
+    error,
+    durationMs: Date.now() - started,
+    newValue:   { extension_name: extensionName },
+    deployMeta: { operation: 'diagnostics.disable_legacy_extension', owner: ownership.owner, reason: ownership.reason },
+  });
+  if (!ownership.writable) {
+    const err = readOnlyError(filePath, ownership);
+    await audit('failed', err.message);
+    throw err;
+  }
+
   const disabled =
     `<!-- DISABLED by ENRS Diagnostics (${new Date().toISOString()}) — was shadowing an ENRS-bound number.\n` +
     `     Re-enable by removing this comment wrapper.\n` +
@@ -319,6 +349,7 @@ export async function disableLegacyExtension(targetDir, file, extensionName) {
 
   const updated = content.slice(0, match.index) + disabled + content.slice(match.index + match[0].length);
   await fs.writeFile(filePath, updated, 'utf8');
+  await audit('success');
 
   return { file: safeFile, extension_name: extensionName, disabled: true };
 }
@@ -378,7 +409,7 @@ async function checkFreeswitchPermissions(label, dirPath) {
   if (!fsIds) {
     return warn(label,
       `${dirPath} — owner uid=${stat.uid} gid=${stat.gid} mode=${mode.toString(8)}. ` +
-      `Could not resolve the 'freeswitch' system user on this box to compare (id command unavailable).`);
+      `Could not resolve the engine system user on this box to compare (id command unavailable).`);
   }
 
   const worldReadable  = (mode & 0o004) !== 0;
@@ -386,10 +417,10 @@ async function checkFreeswitchPermissions(label, dirPath) {
   const ownerReadable  = stat.uid === fsIds.uid && (mode & 0o400) !== 0;
 
   if (worldReadable || groupReadable || ownerReadable) {
-    return pass(label, `${dirPath} — readable by freeswitch (uid=${fsIds.uid}, gid=${fsIds.gid}), mode=${mode.toString(8)}`);
+    return pass(label, `${dirPath} — readable by the engine user (uid=${fsIds.uid}, gid=${fsIds.gid}), mode=${mode.toString(8)}`);
   }
   return fail(label,
-    `${dirPath} owned by uid=${stat.uid} gid=${stat.gid} mode=${mode.toString(8)} — NOT readable by freeswitch (uid=${fsIds.uid}, gid=${fsIds.gid})`,
+    `${dirPath} owned by uid=${stat.uid} gid=${stat.gid} mode=${mode.toString(8)} — NOT readable by the engine user (uid=${fsIds.uid}, gid=${fsIds.gid})`,
     `chown freeswitch:freeswitch "${dirPath}"  OR  chmod o+r "${dirPath}"`
   );
 }
@@ -407,12 +438,12 @@ export async function runDiagnostics() {
   checks.push(await checkDirWritable(
     'Script Directory (Lua)',
     fsPathService.getScriptDir(),
-    'Grant write to freeswitch user: chown freeswitch:freeswitch ' + fsPathService.getScriptDir()
+    'Grant write to the engine user: chown freeswitch:freeswitch ' + fsPathService.getScriptDir()
   ));
   checks.push(await checkDirWritable(
     'Dialplan Directory (search root)',
     fsPathService.getDialplanDir(),
-    'Grant write to freeswitch user: chown freeswitch:freeswitch ' + fsPathService.getDialplanDir()
+    'Grant write to the engine user: chown freeswitch:freeswitch ' + fsPathService.getDialplanDir()
   ));
 
   // 3. Dialplan include chain — where extensions ACTUALLY end up live
@@ -427,7 +458,7 @@ export async function runDiagnostics() {
     checks.push(await checkDirWritable(
       'Dialplan Target Directory (detected)',
       dialplanTargetDir,
-      'Grant write to freeswitch user: chown freeswitch:freeswitch ' + dialplanTargetDir
+      'Grant write to the engine user: chown freeswitch:freeswitch ' + dialplanTargetDir
     ));
   }
 

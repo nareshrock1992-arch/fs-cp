@@ -4,6 +4,8 @@ import { EventEmitter } from 'events';
 import esl from 'modesl';
 import { config } from '../config/index.js';
 import { query }  from '../db/pool.js';
+import { findConferenceOwners } from './conferenceOwnership.js';
+import { logger } from '../infrastructure/index.js';
 import { resolveDialString } from './dialResolver.js';
 
 const { Connection } = esl;
@@ -165,7 +167,7 @@ export function setConferenceRecordingStarting(confName, recPath) {
     recordingStartTimers.delete(confName);
     const e = conferenceRegistry.get(confName);
     if (e && e.recordingState === 'STARTING') {
-      const reason = 'FreeSWITCH did not confirm recording start (5 s timeout — check FS file permissions and recording directory)';
+      const reason = 'SIPCommunication did not confirm recording start (5 s timeout — check file permissions and recording directory)';
       e.recordingState = 'FAILED';
       e.recordingError = reason;
       e.recording      = false;
@@ -207,6 +209,8 @@ export function setConferenceRecordingError(confName, reason) {
 // blocking every HTTP request that arrives during that window.
 function eslCommandTimeout(cmd, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
+    // An ESL command is one line: a line break would start a second, unintended command.
+    if (/[\r\n\0]/.test(String(cmd))) return reject(new Error('ESL command rejected: contains a line break'));
     if (!conn || !isConn) return reject(new Error('ESL not connected'));
 
     let settled = false;
@@ -608,9 +612,48 @@ export function setSocketIO(ioInstance) {
   io = ioInstance;
 }
 
-// ─── Broadcast to all connected browser clients ─────────────
+// ─── Send an event to the browser clients allowed to see it ─────────────
+// Never io.emit(): that reaches sockets that have not logged in. Room names are the
+// ones socketService.authenticateSocket joins.
+//   conference.*  → owning tenant + SUPER_ADMIN (no known owner: SUPER_ADMIN only)
+//   channel.*     → SUPER_ADMIN (caller numbers with no tenant link; the UI does not use them)
+//   others        → any authenticated socket (esl.status)
+const ownerLookups = new Map();           // confName → { at, owner: Promise<tenantId|undefined> }
+const OWNER_CACHE_MS = 60_000;
+
+function conferenceOwner(confName) {
+  const cached = ownerLookups.get(confName);
+  if (cached && Date.now() - cached.at < OWNER_CACHE_MS) return cached.owner;
+  const owner = findConferenceOwners([confName])
+    .then((owners) => {
+      const tenantId = owners.get(confName);
+      // Do not cache "no owner yet": the incident row may follow the conference by moments.
+      if (tenantId == null) ownerLookups.delete(confName);
+      return tenantId;
+    })
+    .catch((err) => {
+      ownerLookups.delete(confName);
+      logger.warn({ module: 'eslService', confName, err: err.message }, 'Conference owner lookup failed — event limited to SUPER_ADMIN');
+      return undefined;
+    });
+  ownerLookups.set(confName, { at: Date.now(), owner });
+  return owner;
+}
+
 function emit(event, data) {
-  if (io) io.emit(event, data);
+  if (!io) return;
+  if (event.startsWith('channel.')) { io.to('role:SUPER_ADMIN').emit(event, data); return; }
+  if (!event.startsWith('conference.')) { io.to('authenticated').emit(event, data); return; }
+  if (!data?.confName) { io.to('role:SUPER_ADMIN').emit(event, data); return; }
+  // Chained on one promise per lookup, so a room's events keep their order.
+  conferenceOwner(data.confName).then((tenantId) => {
+    const target = tenantId == null ? io.to('role:SUPER_ADMIN') : io.to(`tenant:${tenantId}`).to('role:SUPER_ADMIN');
+    target.emit(event, data);
+    if (event === 'conference.ended') ownerLookups.delete(data.confName);
+  }).catch((err) => {
+    // A failed emit must not become an unhandled rejection; the event is dropped and logged.
+    logger.warn({ module: 'eslService', event, confName: data.confName, err: err.message }, 'Conference event delivery failed');
+  });
 }
 
 // ─── Update DB heartbeat record ──────────────────────────────
@@ -1572,7 +1615,7 @@ async function persistEvent(action, details) {
 
 // ─── Connect to FreeSWITCH ───────────────────────────────────
 export function connect() {
-  if (conn) { try { conn.end(); } catch {} }
+  if (conn) { try { conn.end(); } catch { /* old connection already closed */ } }
 
   // Log the resolved host/port so we can immediately verify env vars loaded
   console.log(
@@ -1743,19 +1786,15 @@ export async function originateCampaignCall({
 }) {
   let resolved;
   let resolvedGateway = null;
-  try {
-    if (dialString) {
-      resolved = dialString;
-      // Pre-resolved dial string — no gateway object available; PAI domain falls back to config.
-    } else {
-      const r = await resolveDialString({
-        tenantId, contactId, mobileNumber: number, gatewayId, gatewayName,
-      });
-      resolved        = r.dialString;
-      resolvedGateway = r.gateway;
-    }
-  } catch (resolveErr) {
-    throw resolveErr;
+  if (dialString) {
+    resolved = dialString;
+    // Pre-resolved dial string — no gateway object available; PAI domain falls back to config.
+  } else {
+    const r = await resolveDialString({
+      tenantId, contactId, mobileNumber: number, gatewayId, gatewayName,
+    });
+    resolved        = r.dialString;
+    resolvedGateway = r.gateway;
   }
 
   // ENS outbound identity: source is always the configured blast_clid (via clid param).
@@ -1800,10 +1839,12 @@ export async function originateCampaignCall({
   } else {
     if (messageText) {
       // messageText should always be resolved to a WAV by campaignEngine before
-      // reaching this point. If it arrives here, TTS synthesis failed — park the call
-      // rather than attempting FreeSWITCH speak (mod_flite is disabled).
+      // reaching this point. If it does, there is nothing to play (mod_flite is disabled).
+      // Fail the destination instead of parking: a parked call answers in silence and
+      // would be counted as delivered.
       logger.error({ module: 'eslService', campaignId, destId },
-        'messageText reached originateCampaignCall without a WAV — mod_flite is disabled; parking call');
+        'messageText reached originateCampaignCall without a WAV — mod_flite is disabled; not dialling');
+      throw new Error('No playable audio for this destination');
     }
     app = '&park()';
   }
@@ -2461,4 +2502,143 @@ export function startBackgroundJobs() {
       );
     }).catch(() => {});
   }, 120_000);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Queue Eligibility (mod_callcenter) — Phase 2
+//
+// Decide whether a mod_callcenter queue can realistically answer a call, BEFORE
+// an IVR transfers into it. Uses ONLY the three validated read-only global
+// commands (per Phase 1B runtime evidence — the per-queue `queue count` /
+// `queue list members|agents|tiers` subcommands are NOT usable on this FS):
+//     callcenter_config queue list
+//     callcenter_config agent list
+//     callcenter_config tier list
+// Membership comes from `tier list` (NOT the global agent count); routability is
+// derived by joining tier membership with `agent list` status/state.
+//
+// This is a POINT-IN-TIME SNAPSHOT: it does NOT reserve an agent or guarantee a
+// subsequent transfer is accepted. On any ESL/parse/data inconsistency the
+// callers FAIL CLOSED (never report eligible).
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Pipe-delimited `callcenter_config *_list` table parser. Returns
+// { rows:[{header→value}], header } or { err } for -ERR / unusable output.
+// Does NOT depend on any specific Phase-1B sample values.
+export function parseCcTable(raw) {
+  const text = String(raw ?? '').trim();
+  if (text === '') return { err: 'empty response' };
+  if (text.startsWith('-ERR')) return { err: text.slice(0, 200) };
+  const lines = text.split('\n').map(l => l.replace(/\r$/, ''));
+  // Drop FreeSWITCH's trailing "+OK" terminator line(s).
+  const data = lines.filter(l => l.trim() !== '' && l.trim() !== '+OK' && !l.startsWith('+OK '));
+  if (data.length === 0) return { rows: [], header: [] }; // valid empty set (no header emitted)
+  if (!data[0].includes('|')) return { err: 'no header row' };
+  const header = data[0].split('|').map(h => h.trim());
+  const rows = data.slice(1).map(line => {
+    const cols = line.split('|');
+    const o = {};
+    header.forEach((h, i) => { o[h] = (cols[i] ?? '').trim(); });
+    return o;
+  });
+  return { rows, header };
+}
+
+// Pure eligibility evaluator over already-parsed row arrays. No ESL, no I/O —
+// unit-testable with the real table shapes. Throws on untrustworthy data
+// (a tier member with no matching agent record) so callers fail closed.
+// Bound the per-agent diagnostic array so a very large tier never produces an
+// unbounded log/response payload. The eligibility COUNTS are always over all
+// members; only the explanatory `detail` list is capped.
+const ELIG_DETAIL_CAP = 50;
+
+// Describes how the three callcenter lists were obtained. They are THREE
+// INDEPENDENT reads (see getQueueEligibility) — not one atomic snapshot — so a
+// result can, in principle, combine states that never co-existed at one instant.
+// `consistent` is true only when every tier member resolved to an agent record.
+function eligibilitySnapshot(consistent) {
+  return {
+    source: 'callcenter_config {queue,agent,tier} list',
+    atomic: false,                 // three independent ESL reads — NOT a single snapshot
+    consistent,                    // false ⇒ data was incomplete/inconsistent, not a real negative
+  };
+}
+
+export function evaluateQueueEligibility(queueName, { queues, agents, tiers }) {
+  const q = String(queueName || '').trim();
+  const zero = { queue: q, queue_exists: false, members: 0, logged_in: 0, available: 0, busy: 0, paused: 0, eligible: false };
+
+  const queueExists = (queues || []).some(r => r.name === q);
+  if (!queueExists) return { ...zero, reason: 'QUEUE_NOT_FOUND', detail: [], snapshot: eligibilitySnapshot(true) };
+
+  const agentByName = new Map((agents || []).map(a => [a.name, a]));
+  const memberTiers = (tiers || []).filter(t => t.queue === q);
+  const members = memberTiers.length;
+  if (members === 0) return { ...zero, queue_exists: true, reason: 'NO_MEMBERS', detail: [], snapshot: eligibilitySnapshot(true) };
+
+  // Per-agent diagnostic breakdown (bounded, PII-safe: agent login id + the
+  // operational status/state/tier_state only — never contact/endpoint/secrets).
+  // It EXPLAINS the counts; it never changes them or the reason.
+  const detail = [];
+  let logged_in = 0, paused = 0, available = 0, busy = 0;
+  for (const t of memberTiers) {
+    const a = agentByName.get(t.agent);
+    if (!a) {
+      // Listed tier member with no agent record → inconsistent snapshot.
+      // Do NOT count as available; fail the whole check closed.
+      throw new Error(`queue-eligibility: tier member "${t.agent}" has no agent record (inconsistent)`);
+    }
+    let classification;
+    if (a.status === 'Logged Out') {
+      classification = 'logged_out';                 // not logged in
+    } else {
+      logged_in++;
+      if (a.status === 'On Break') {
+        paused++;                                     // paused
+        classification = 'paused';
+      } else {
+        const routable = a.status === 'Available'
+          && (a.state === 'Waiting' || a.state === 'Idle')
+          && t.state === 'Ready';
+        if (routable) { available++; classification = 'routable'; }
+        else          { busy++;      classification = 'not_routable'; } // logged-in, not paused, not routable
+      }
+    }
+    if (detail.length < ELIG_DETAIL_CAP) {
+      detail.push({ agent: t.agent, status: a.status, state: a.state, tier_state: t.state, classification });
+    }
+  }
+
+  // Deterministic reason order (see Phase 1B §12).
+  let reason;
+  if (available >= 1)            reason = 'ELIGIBLE';
+  else if (logged_in === 0)      reason = 'NO_AGENTS_LOGGED_IN';
+  else if (paused === logged_in) reason = 'ALL_AGENTS_PAUSED';
+  else                           reason = 'NO_AVAILABLE_AGENTS';
+
+  return {
+    queue: q, queue_exists: true, members, logged_in, available, busy, paused,
+    eligible: available >= 1, reason,
+    detail, detail_truncated: members > ELIG_DETAIL_CAP,
+    snapshot: eligibilitySnapshot(true),
+  };
+}
+
+// Fetch + parse + evaluate. Reuses the single shared ESL connection via
+// eslCommandTimeout. Throws on ESL/parse failure → caller returns CHECK_ERROR.
+export async function getQueueEligibility(queueName, { timeoutMs = 5000 } = {}) {
+  const q = String(queueName || '').trim();
+  if (q === '') throw new Error('queue-eligibility: queue is required');
+  const [qRaw, aRaw, tRaw] = await Promise.all([
+    eslCommandTimeout('callcenter_config queue list', timeoutMs),
+    eslCommandTimeout('callcenter_config agent list', timeoutMs),
+    eslCommandTimeout('callcenter_config tier list', timeoutMs),
+  ]);
+  const queues = parseCcTable(qRaw);
+  const agents = parseCcTable(aRaw);
+  const tiers  = parseCcTable(tRaw);
+  if (queues.err) throw new Error(`queue-eligibility: queue list parse error (${queues.err})`);
+  if (agents.err) throw new Error(`queue-eligibility: agent list parse error (${agents.err})`);
+  if (tiers.err)  throw new Error(`queue-eligibility: tier list parse error (${tiers.err})`);
+  return evaluateQueueEligibility(q, { queues: queues.rows, agents: agents.rows, tiers: tiers.rows });
 }

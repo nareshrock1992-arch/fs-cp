@@ -1,12 +1,15 @@
+import { notify } from '../../components/ui/Toast.jsx';
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { useAuthStore } from '../../store/authStore.js';
 import { Plus, Pencil, Trash2, ToggleLeft, ToggleRight, Users, User, ChevronDown, Search, Play, Check, X } from 'lucide-react';
 import { api } from '../../api/client.js';
+import { useMediaUrl } from '../../api/mediaAccess.js';
 import Modal from '../../components/ui/Modal.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import ContactPicker from '../../components/ui/ContactPicker.jsx';
 import PageHeader from '../../components/ui/PageHeader.jsx';
+import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
 
 // ── Collapsible section wrapper ───────────────────────────────────────────────
 
@@ -37,6 +40,7 @@ function MediaPickerField({ value, onChange }) {
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const [previewId, setPreviewId] = useState(null);
+  const { url: previewUrl } = useMediaUrl('media', previewId, 'stream');
   const audioRef = useRef(null);
   const timerRef = useRef(null);
   const displayName = value ? value.replace(/^\/media\//, '') : '';
@@ -130,8 +134,8 @@ function MediaPickerField({ value, onChange }) {
               );
             })}
           </div>
-          {previewId && (
-            <audio ref={audioRef} autoPlay src={api.mediaLibrary.streamUrl(previewId)}
+          {previewId && previewUrl && (
+            <audio ref={audioRef} autoPlay src={previewUrl}
               onEnded={() => setPreviewId(null)} className="hidden" />
           )}
         </div>
@@ -280,7 +284,7 @@ export default function EnsList() {
       setGroups(g.groups || []);
       setContacts(c.contacts || []);
       setGateways(gw.gateways || []);
-    } catch {}
+    } catch (e) { notify(`ENS configurations could not be loaded: ${e.message}`); }
   }
 
   useEffect(() => { setModal(null); load(); }, [activeTenantId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -417,12 +421,12 @@ export default function EnsList() {
   }
 
   async function del(r) {
-    if (!confirm(`Delete ENS configuration "${r.name}"?`)) return;
-    try { await api.ens.remove(r.id); load(); } catch (e) { alert(e.message); }
+    if (!(await confirmAction({ title: 'Delete ENS configuration', message: `Delete ENS configuration "${r.name}"?`, confirmLabel: 'Delete' }))) return;
+    try { await api.ens.remove(r.id); load(); } catch (e) { notify(e.message); }
   }
 
   async function toggle(r) {
-    try { await api.ens.toggle(r.id); load(); } catch (e) { alert(e.message); }
+    try { await api.ens.toggle(r.id); load(); } catch (e) { notify(e.message); }
   }
 
   const orgName = id => orgs.find(o => o.id === id)?.name || '—';
@@ -497,8 +501,8 @@ export default function EnsList() {
                       ? <ToggleRight size={14} className="text-green-500" />
                       : <ToggleLeft  size={14} />}
                   </button>
-                  <button onClick={() => openEdit(r)} className="btn-ghost p-1.5"><Pencil size={13} /></button>
-                  <button onClick={() => del(r)} className="btn-ghost p-1.5 text-red-500"><Trash2 size={13} /></button>
+                  <button type="button" onClick={() => openEdit(r)} className="btn-ghost p-1.5" aria-label={`Edit ${r.name}`} title="Edit"><Pencil size={13} aria-hidden="true" /></button>
+                  <button type="button" onClick={() => del(r)} className="btn-ghost p-1.5 text-red-500" aria-label={`Delete ${r.name}`} title="Delete"><Trash2 size={13} aria-hidden="true" /></button>
                 </div>
               </Td>
             </Tr>
@@ -659,7 +663,7 @@ export default function EnsList() {
                   </p>
                 </div>
                 <div>
-                  <label className="label">FreeSWITCH Gateway Name</label>
+                  <label className="label">SIPCommunication Gateway Name</label>
                   <input
                     className={`input font-mono ${form.gateway_override && !/^[a-zA-Z0-9\-_.]+$/.test(form.gateway_override) ? 'border-red-400 focus:ring-red-400' : ''}`}
                     value={form.gateway_override}
@@ -669,7 +673,7 @@ export default function EnsList() {
                   />
                   {form.gateway_override && !/^[a-zA-Z0-9\-_.]+$/.test(form.gateway_override)
                     ? <p className="text-[11px] text-red-500 mt-1">Only letters, numbers, -, _, and . are allowed.</p>
-                    : <p className="text-[11px] text-text-muted mt-1">Optional. Enter an existing FreeSWITCH gateway name. Leave empty to use the selected gateway.</p>
+                    : <p className="text-[11px] text-text-muted mt-1">Optional. Enter an existing SIPCommunication gateway name. Leave empty to use the selected gateway.</p>
                   }
                 </div>
 
@@ -710,7 +714,7 @@ export default function EnsList() {
                 <div className="col-span-2 rounded-lg bg-surface-hover border border-surface-border px-3 py-2">
                   <p className="text-[10px] font-semibold text-text-secondary uppercase tracking-wide mb-1">Routing Priority</p>
                   <ol className="text-[11px] text-text-muted space-y-0.5 list-decimal list-inside">
-                    <li><span className="text-text-primary font-medium">FreeSWITCH Gateway Name</span> — manual XML-only gateway</li>
+                    <li><span className="text-text-primary font-medium">SIPCommunication Gateway Name</span> — manual XML-only gateway</li>
                     <li>Selected Gateway — managed gateway from dropdown above</li>
                     <li>Organization Default Gateway</li>
                     <li>Tenant Default Gateway</li>

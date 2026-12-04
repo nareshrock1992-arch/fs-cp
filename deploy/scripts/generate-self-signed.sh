@@ -36,6 +36,16 @@ ENV_FILE="${DEPLOY_DIR}/.env"
 
 SERVER_NAME=$(grep -E '^SERVER_NAME=' "${ENV_FILE}" | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$//' | tr -d '"'"'")
 [[ -n "${SERVER_NAME}" ]] || die "SERVER_NAME is not set in ${ENV_FILE}"
+SERVER_IP=$(grep -E '^SERVER_IP=' "${ENV_FILE}" | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$//' | tr -d '"'"'")
+
+# Subject Alternative Names: every name/IP users or the browser-phone relay use.
+# An IP must be listed as IP:, a host name as DNS: (an IP written as DNS: is not
+# accepted by browsers, and a host name written as IP: makes openssl fail).
+is_ip() { [[ "$1" =~ ^[0-9]{1,3}([.][0-9]{1,3}){3}$ ]]; }
+SAN=""
+add_san() { local n="$1"; [[ -n "${n}" ]] || return 0; local e; if is_ip "${n}"; then e="IP:${n}"; else e="DNS:${n}"; fi
+  case ",${SAN}," in *",${e},"*) ;; *) SAN="${SAN:+${SAN},}${e}";; esac; }
+add_san "${SERVER_NAME}"; add_san "${SERVER_IP}"; add_san localhost; add_san 127.0.0.1
 
 SSL_DIR="${DEPLOY_DIR}/ssl"
 CERT="${SSL_DIR}/fullchain.pem"
@@ -73,6 +83,7 @@ fi
 # ---------------------------------------------------------------------------
 step "Generating self-signed certificate"
 info "  CN: ${SERVER_NAME}"
+info "  Names in the certificate: ${SAN}"
 info "  Output: ${SSL_DIR}/"
 
 mkdir -p "${SSL_DIR}"
@@ -83,7 +94,7 @@ openssl req -x509 -nodes \
   -out "${CERT}" \
   -days 365 \
   -subj "/CN=${SERVER_NAME}/O=Omni Platform/C=US" \
-  -addext "subjectAltName=IP:${SERVER_NAME},DNS:${SERVER_NAME}" \
+  -addext "subjectAltName=${SAN}" \
   2>/dev/null
 
 chmod 600 "${KEY}"

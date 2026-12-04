@@ -1,7 +1,70 @@
-const BASE = import.meta.env.VITE_API_URL || '/api/v1';
+export const BASE = import.meta.env.VITE_API_URL || '/api/v1';
+
+// Query string from a filter object. Unset filters (undefined / null) are left out: URLSearchParams turns
+// undefined into the text "undefined", and the ENS Campaigns "All" tab sent
+// ?status=undefined, which matched no campaign, so the list was always empty.
+export function qs(q) {
+  if (q instanceof URLSearchParams) return q;
+  const out = new URLSearchParams();
+  for (const [k, v] of Object.entries(q || {})) {
+    if (v === undefined || v === null) continue;   // '' is still sent, as before
+    out.append(k, String(v));
+  }
+  return out;
+}
+
+// The browser's IANA time zone (e.g. "Asia/Riyadh"); undefined leaves the export in UTC.
+export function viewerTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch { return undefined; }
+}
 
 function getToken() {
   return localStorage.getItem('enrs_token');
+}
+
+/** True when the access token has expired or can't be read. JWT payloads are base64url. */
+export function isTokenExpired(token, now = Date.now()) {
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(atob(part.padEnd(part.length + ((4 - (part.length % 4)) % 4), '=')));
+    return !(payload.exp * 1000 > now);
+  } catch {
+    return true;
+  }
+}
+
+let refreshing = null;
+
+/**
+ * Renews the 15-minute access token from the 7-day httpOnly refresh cookie.
+ * One request at a time: callers that arrive while a renewal is running share
+ * it (a page load used to send one refresh per API call). Stores the new token
+ * unless the user signed out meanwhile.
+ * Resolves { token } on success, else { status } (0 = network error).
+ */
+export function refreshAccessToken() {
+  if (!refreshing) {
+    refreshing = (async () => {
+      let res;
+      try {
+        res = await fetch(`${BASE}/auth/refresh`, { method: 'POST', credentials: 'include' });
+      } catch {
+        return { status: 0 };
+      }
+      if (!res.ok) return { status: res.status };
+      const { token } = await res.json().catch(() => ({}));
+      if (!token) return { status: 0 };
+      if (getToken()) localStorage.setItem('enrs_token', token);
+      return { token };
+    })().finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+
+const isAuthPath = path => path === '/auth/login' || path === '/auth/refresh';
+
+function isSuperAdmin() {
+  try { return JSON.parse(localStorage.getItem('enrs_user') || 'null')?.role === 'SUPER_ADMIN'; } catch { return false; }
 }
 
 function getActiveTenantId() {
@@ -16,6 +79,12 @@ function getActiveTenantId() {
 }
 
 async function request(method, path, body, opts = {}) {
+  // Renew an expired token before sending, instead of collecting a 401 first.
+  // A refused renewal is handled by the 401 branch below.
+  if (!isAuthPath(path) && !opts.headers?.Authorization) {
+    const current = getToken();
+    if (current && isTokenExpired(current)) await refreshAccessToken();
+  }
   const token = getToken();
   const activeTenantId = getActiveTenantId();
 
@@ -43,16 +112,15 @@ async function request(method, path, body, opts = {}) {
     body: resolvedBody instanceof FormData ? resolvedBody : resolvedBody ? JSON.stringify(resolvedBody) : undefined,
   });
 
-  if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
-    const refreshRes = await fetch(`${BASE}/auth/refresh`, {
-      method: 'POST', credentials: 'include',
-    });
-    if (refreshRes.ok) {
-      const { token: newToken } = await refreshRes.json();
-      localStorage.setItem('enrs_token', newToken);
+  if (res.status === 401 && !isAuthPath(path)) {
+    const renewed = await refreshAccessToken();
+    if (renewed.token) {
       return request(method, path, body, {
-        ...opts, headers: { Authorization: `Bearer ${newToken}` }
+        ...opts, headers: { Authorization: `Bearer ${renewed.token}` }
       });
+    } else if (renewed.status === 0) {
+      // Backend unreachable: keep the session; the next call tries again.
+      throw Object.assign(new Error('Could not reach the server. Try again.'), { status: 0 });
     } else {
       localStorage.removeItem('enrs_token');
       localStorage.removeItem('enrs_user');
@@ -62,6 +130,7 @@ async function request(method, path, body, opts = {}) {
     }
   }
 
+  if (opts.blob && res.ok) return res.blob();
   const data = await res.json().catch(() => ({ error: res.statusText }));
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { data, status: res.status });
   return data;
@@ -80,8 +149,12 @@ export const api = {
   dashChart:   (p) => request('GET', `/dashboard/chart?period=${p || 'week'}`),
 
   // Tenants (SUPER_ADMIN only)
+  audit: {
+    list: (q) => request('GET', `/audit?${qs(q || {})}`),
+  },
+
   tenants: {
-    list:   (q)      => request('GET',   `/tenants?${new URLSearchParams({ limit: 1000, ...(q || {}) })}`),
+    list:   (q)      => request('GET',   `/tenants?${qs({ limit: 1000, ...(q || {}) })}`),
     get:    (id)     => request('GET',   `/tenants/${id}`),
     create: (d)      => request('POST',  '/tenants', d),
     update: (id, d)  => request('PATCH', `/tenants/${id}`, d),
@@ -89,7 +162,7 @@ export const api = {
 
   // Users
   users: {
-    list:   (q)      => request('GET',    `/users?${new URLSearchParams({ ...(q || {}) })}`),
+    list:   (q)      => request('GET',    `/users?${qs({ ...(q || {}) })}`),
     get:    (id)     => request('GET',    `/users/${id}`),
     create: (d)      => request('POST',   '/users', d),
     update: (id, d)  => request('PUT',    `/users/${id}`, d),
@@ -98,7 +171,7 @@ export const api = {
 
   // Organizations
   orgs: {
-    list:   (q)      => request('GET',    `/organizations?${new URLSearchParams({ limit: 1000, ...(q || {}) })}`),
+    list:   (q)      => request('GET',    `/organizations?${qs({ limit: 1000, ...(q || {}) })}`),
     get:    (id)     => request('GET',    `/organizations/${id}`),
     create: (d)      => request('POST',   '/organizations', d),
     update: (id, d)  => request('PUT',    `/organizations/${id}`, d),
@@ -123,22 +196,37 @@ export const api = {
 
   // Contacts
   contacts: {
-    list:       (q)      => request('GET',    `/contacts?${new URLSearchParams({ limit: 1000, ...(q || {}) })}`),
+    list:       (q)      => request('GET',    `/contacts?${qs({ limit: 1000, ...(q || {}) })}`),
     get:        (id)     => request('GET',    `/contacts/${id}`),
-    create:     (d)      => request('POST',   '/contacts', d),
+    create:     (d)      => request('POST',   '/contacts', d),   // may update the organization's existing contact (upserted: true)
+    // What saving these identifiers would do: { status: new | update | other_organization | conflict, ... }
+    identityCheck: (q)   => request('GET',    `/contacts/identity-check?${qs(q || {})}`),
     update:     (id, d)  => request('PUT',    `/contacts/${id}`, d),
     remove:     (id)     => request('DELETE', `/contacts/${id}`),
-    bulkUpload: (orgId, file) => {
+    // Emergency Contacts page: one server-side page (no forced limit, unlike list()).
+    page:       (q)      => request('GET',    `/contacts?${qs(q || {})}`),
+    roles:      ()       => request('GET',    '/contacts/roles'),
+    exportCsv:  (q)      => request('GET',    `/contacts/export?${qs(q || {})}`, undefined, { blob: true }),
+    bulkDelete: (ids)    => request('POST',   '/contacts/bulk-delete', { ids }),
+    importTemplate: (format) => request('GET', `/contacts/import-template?${qs({ format })}`, undefined, { blob: true }),
+    // opts.mode: 'preview' (check only) | 'commit'; opts.tenantId: explicit target tenant
+    // (SUPER_ADMIN under All Tenants). orgId: only for files without an organization column.
+    bulkUpload: (orgId, file, opts = {}) => {
       const fd = new FormData();
       fd.append('file', file);
-      fd.append('organization_id', orgId);
+      if (orgId) fd.append('organization_id', orgId);
+      if (opts.mode) fd.append('mode', opts.mode);
+      // request() does not add the selected tenant to multipart bodies; the server must
+      // still see it so a SUPER_ADMIN imports only into the selected or chosen tenant.
+      const tenantId = getActiveTenantId() || (opts.tenantId && isSuperAdmin() ? Number(opts.tenantId) : null);
+      if (tenantId) fd.append('tenant_id', tenantId);
       return request('POST', '/contacts/bulk-upload', fd);
     },
   },
 
   // Responder Groups
   groups: {
-    list:         (q)         => request('GET',    `/groups?${new URLSearchParams({ limit: 1000, ...(q || {}) })}`),
+    list:         (q)         => request('GET',    `/groups?${qs({ limit: 1000, ...(q || {}) })}`),
     get:          (id)        => request('GET',    `/groups/${id}`),
     create:       (d)         => request('POST',   '/groups', d),
     update:       (id, d)     => request('PUT',    `/groups/${id}`, d),
@@ -149,19 +237,19 @@ export const api = {
 
   // ENS
   ens: {
-    list:       (q)      => request('GET',    `/ens/configurations?${new URLSearchParams(q || {})}`),
+    list:       (q)      => request('GET',    `/ens/configurations?${qs(q || {})}`),
     get:        (id)     => request('GET',    `/ens/configurations/${id}`),
     create:     (d)      => request('POST',   '/ens/configurations', d),
     update:     (id, d)  => request('PUT',    `/ens/configurations/${id}`, d),
     toggle:     (id)     => request('PATCH',  `/ens/configurations/${id}/toggle`),
     remove:     (id)     => request('DELETE', `/ens/configurations/${id}`),
-    notifications: (q)   => request('GET',    `/ens/notifications?${new URLSearchParams(q || {})}`),
+    notifications: (q)   => request('GET',    `/ens/notifications?${qs(q || {})}`),
     trigger:    (d)      => request('POST',   '/ens/notifications', d),
   },
 
   // ERS
   ers: {
-    list:       (q)      => request('GET',    `/ers/configurations?${new URLSearchParams(q || {})}`),
+    list:       (q)      => request('GET',    `/ers/configurations?${qs(q || {})}`),
     get:        (id)     => request('GET',    `/ers/configurations/${id}`),
     create:     (d)      => request('POST',   '/ers/configurations', d),
     update:     (id, d)  => request('PUT',    `/ers/configurations/${id}`, d),
@@ -169,7 +257,7 @@ export const api = {
     remove:     (id)     => request('DELETE', `/ers/configurations/${id}`),
     tierGroups:       (id)   => request('GET', `/ers/configurations/${id}/tier-groups`),
     updateTierGroups: (id, d) => request('PUT', `/ers/configurations/${id}/tier-groups`, d),
-    incidents:        (q)    => request('GET',  `/ers/incidents?${new URLSearchParams(q || {})}`),
+    incidents:        (q)    => request('GET',  `/ers/incidents?${qs(q || {})}`),
     incident:         (uuid) => request('GET',  `/ers/incidents/${uuid}/detail`),
     queue:            ()     => request('GET',  '/ers/queue'),
     completeIncident: (uuid, body) => request('POST', `/ers/incidents/${uuid}/complete`, body || {}),
@@ -182,7 +270,7 @@ export const api = {
 
   // Service Registry (emergency numbers — full CRUD)
   services: {
-    list:   (q)      => request('GET',    `/services?${new URLSearchParams(q || {})}`),
+    list:   (q)      => request('GET',    `/services?${qs(q || {})}`),
     get:    (id)     => request('GET',    `/services/${id}`),
     create: (d)      => request('POST',   '/services', d),
     update: (id, d)  => request('PUT',    `/services/${id}`, d),
@@ -191,9 +279,9 @@ export const api = {
 
   // ENS Campaigns
   campaigns: {
-    list:         (q)      => request('GET',  `/campaigns?${new URLSearchParams(q || {})}`),
+    list:         (q)      => request('GET',  `/campaigns?${qs(q || {})}`),
     get:          (id)     => request('GET',  `/campaigns/${id}`),
-    destinations: (id, q)  => request('GET',  `/campaigns/${id}/destinations?${new URLSearchParams(q || {})}`),
+    destinations: (id, q)  => request('GET',  `/campaigns/${id}/destinations?${qs(q || {})}`),
     trigger:      (d)      => request('POST', '/campaigns', d),
     pause:        (id)     => request('POST', `/campaigns/${id}/pause`),
     resume:       (id)     => request('POST', `/campaigns/${id}/resume`),
@@ -204,17 +292,23 @@ export const api = {
   // Reports
   reports: {
     // Legacy endpoints (kept for backward-compat with old pages)
-    notifications: (q) => request('GET', `/reports/notifications?${new URLSearchParams(q || {})}`),
+    notifications: (q) => request('GET', `/reports/notifications?${qs(q || {})}`),
     contactUsage:  ()  => request('GET', '/reports/contact-usage'),
-    ensBroadcasts: (q) => request('GET', `/reports/ens-broadcasts?${new URLSearchParams(q || {})}`),
+    ensBroadcasts: (q) => request('GET', `/reports/ens-broadcasts?${qs(q || {})}`),
     // Unified paginated report endpoints
-    ers:           (q) => request('GET', `/reports/ers?${new URLSearchParams(q || {})}`),
+    ers:           (q) => request('GET', `/reports/ers?${qs(q || {})}`),
     ersDetail:     (uuid) => request('GET', `/reports/ers/${uuid}`),
-    ens:              (q)    => request('GET', `/reports/ens?${new URLSearchParams(q || {})}`),
+    ens:              (q)    => request('GET', `/reports/ens?${qs(q || {})}`),
     ensDetail:        (uuid) => request('GET', `/reports/ens/${uuid}`),
     // Campaign engine report (ens_campaigns / ens_campaign_destinations)
-    ensCampaigns:     (q)    => request('GET', `/reports/ens-campaigns?${new URLSearchParams(q || {})}`),
+    ensCampaigns:     (q)    => request('GET', `/reports/ens-campaigns?${qs(q || {})}`),
     ensCampaignDetail:(id)   => request('GET', `/reports/ens-campaigns/${id}`),
+    // Excel exports (returned as a Blob; the session token is sent as for any API call)
+    ensCampaignsExport: (q) => request('GET', `/reports/ens-campaigns/export?${qs(q || {})}`, undefined, { blob: true }),
+    // Single-item reports are written in the viewer's time zone (named in the file).
+    ensCampaignExport:  (id) => request('GET', `/reports/ens-campaigns/${id}/export?${qs({ tz: viewerTimeZone() })}`, undefined, { blob: true }),
+    ersExport:          (q) => request('GET', `/reports/ers/export?${qs(q || {})}`, undefined, { blob: true }),
+    ersIncidentExport:  (uuid) => request('GET', `/reports/ers/${uuid}/export?${qs({ tz: viewerTimeZone() })}`, undefined, { blob: true }),
   },
 
   // Settings
@@ -228,6 +322,11 @@ export const api = {
     testMode:         ()          => request('GET', '/settings/test-mode'),
   },
 
+  // Phone registrations + SIP trunk status (read-only, admins)
+  phoneRegistrations: {
+    list: () => request('GET', '/phone-registrations'),
+  },
+
   // Telephony gateways (Phase 4 — gateway-agnostic dialing)
   gateways: {
     list:   ()       => request('GET',    '/gateways'),
@@ -239,13 +338,16 @@ export const api = {
 
   // IVR flows
   ivr: {
-    list:     (q)           => request('GET',    `/ivr/flows?${new URLSearchParams(q || {})}`),
+    list:     (q)           => request('GET',    `/ivr/flows?${qs(q || {})}`),
     get:      (uuid)        => request('GET',    `/ivr/flows/${uuid}`),
     create:   (d)           => request('POST',   '/ivr/flows', d),
     update:   (uuid, d)     => request('PUT',    `/ivr/flows/${uuid}`, d),
     delete:   (uuid)        => request('DELETE', `/ivr/flows/${uuid}`),
     validate: (uuid, graph) => request('POST',   `/ivr/flows/${uuid}/validate`, graph ? { graph } : {}),
-    publish:  (uuid, notes) => request('POST',   `/ivr/flows/${uuid}/publish`, { change_notes: notes || undefined }),
+    // expectedDraftHash: the draft fingerprint this tab last loaded/saved; the server
+    // refuses (409 DRAFT_CONFLICT) if the stored draft changed elsewhere (KF-31).
+    publish:  (uuid, notes, expectedDraftHash) => request('POST', `/ivr/flows/${uuid}/publish`,
+      { change_notes: notes || undefined, expected_draft_hash: expectedDraftHash || undefined }),
     versions: (uuid)        => request('GET',    `/ivr/flows/${uuid}/versions`),
     getVersion: (uuid, v)   => request('GET',    `/ivr/flows/${uuid}/versions/${v}`),
     bind:             (uuid, numId) => request('PATCH',  `/ivr/flows/${uuid}/bind`, { emergency_number_id: numId }),
@@ -257,7 +359,7 @@ export const api = {
 
   // Media
   media: {
-    list:   (q)   => request('GET',    `/media?${new URLSearchParams(q || {})}`),
+    list:   (q)   => request('GET',    `/media?${qs(q || {})}`),
     upload: (orgId, type, file) => {
       const fd = new FormData();
       fd.append('file', file);
@@ -271,7 +373,7 @@ export const api = {
   // Media Library (enterprise replacement for Audio Library)
   mediaLibrary: {
     list: (q) => {
-      const p = new URLSearchParams();
+      const p = qs();
       Object.entries(q || {}).forEach(([k, v]) => {
         if (v != null && v !== '' && v !== 'undefined') p.set(k, v);
       });
@@ -284,19 +386,17 @@ export const api = {
     update:      (id,d) => request('PUT',    `/media-library/${id}`, d),
     deploy:      (id)   => request('POST',   `/media-library/${id}/deploy`),
     remove:      (id)   => request('DELETE', `/media-library/${id}`),
-    // Token-bearing URLs for <audio src> and <a download> — browser can't set Authorization header.
-    // BASE already includes the sub-path prefix (/enrs/api/v1 in prod, /api/v1 in dev),
-    // so these URLs resolve correctly regardless of the nginx deployment path.
-    streamUrl:   (id)   => `${BASE}/media-library/${id}/stream?token=${getToken() || ''}`,
-    downloadUrl: (id)   => `${BASE}/media-library/${id}/download?token=${getToken() || ''}`,
-    waveformUrl: (id)   => `${BASE}/media-library/${id}/waveform?token=${getToken() || ''}`,
+    // <audio src> / <a download> cannot send an Authorization header, so the UI asks for a
+    // short-lived signature scoped to one file + purpose (see api/mediaAccess.js) instead of
+    // putting the session token in the URL.
+    access:      (id, purpose = 'stream') => request('GET', `/media-library/${id}/access?purpose=${purpose}`),
     waveform:    (id)   => request('GET',    `/media-library/${id}/waveform`),
   },
 
   // Conference Recording Management
   recordings: {
     list: (q) => {
-      const p = new URLSearchParams();
+      const p = qs();
       Object.entries(q || {}).forEach(([k, v]) => {
         if (v != null && v !== '' && v !== 'undefined') p.set(k, v);
       });
@@ -306,15 +406,13 @@ export const api = {
     update:      (id,d) => request('PUT',    `/recordings/${id}`, d),
     archive:     (id)   => request('POST',   `/recordings/${id}/archive`),
     remove:      (id)   => request('DELETE', `/recordings/${id}`),
-    // Token-bearing URLs for <audio src> and <a download> — same sub-path fix as mediaLibrary.
-    streamUrl:   (id)   => `${BASE}/recordings/${id}/stream?token=${getToken() || ''}`,
-    downloadUrl: (id)   => `${BASE}/recordings/${id}/download?token=${getToken() || ''}`,
+    access:      (id, purpose = 'stream') => request('GET', `/recordings/${id}/access?purpose=${purpose}`),
     waveform:    (id)   => request('GET',    `/recordings/${id}/waveform`),
   },
 
   // Legacy deployment audio (kept for IVR Builder backward-compat)
   deployment: {
-    listAudio:      (q)       => request('GET',    `/deployment/audio?${new URLSearchParams(q || {})}`),
+    listAudio:      (q)       => request('GET',    `/deployment/audio?${qs(q || {})}`),
     scanAudio:      ()        => request('POST',   '/deployment/audio/scan'),
     listCategories: ()        => request('GET',    '/deployment/audio/categories'),
     uploadAudio:    (formData) => request('POST',  '/deployment/audio/upload', formData),
@@ -364,13 +462,14 @@ export const api = {
     providers:     ()                       => request('GET',  '/platform/config/providers'),
     summary:       ()                       => request('GET',  '/platform/config/summary'),
     platformStatus: ()                      => request('GET',  '/platform/config/status'),
+    inspectDialplan: ()                     => request('GET',  '/platform/config/dialplan/inspection'),
     read:          (id)                     => request('GET',  `/platform/config/${id}`),
     preview:       (id, changes, checksum)         => request('POST', `/platform/config/${id}/preview`, { changes, expectedChecksum: checksum ?? undefined }),
     deploy:        (id, changes, reason, checksum) => request('POST', `/platform/config/${id}/deploy`, { changes, reason, expectedChecksum: checksum ?? undefined }),
     rollback:      (id, versionId, reason)  => request('POST', `/platform/config/${id}/rollback/${versionId}`, { reason }),
-    history:       (id, params)             => request('GET',  `/platform/config/${id}/history?${new URLSearchParams(params ?? {})}`),
+    history:       (id, params)             => request('GET',  `/platform/config/${id}/history?${qs(params ?? {})}`),
     diff:          (id, v1, v2)             => request('GET',  `/platform/config/${id}/history/${v1}/diff/${v2}`),
     audit:         (id)                     => request('GET',  `/platform/config/${id}/audit`),
-    auditGlobal:   (params)                 => request('GET',  `/platform/config/audit?${new URLSearchParams(params ?? {})}`),
+    auditGlobal:   (params)                 => request('GET',  `/platform/config/audit?${qs(params ?? {})}`),
   },
 };

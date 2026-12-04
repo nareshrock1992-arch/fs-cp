@@ -17,6 +17,7 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fsPathService } from './freeSwitchPathService.js';
+import { fsConfig } from '../config/fsConfig.js';
 import { generateIvrExecutorLua } from '../utils/luaGenerator.js';
 import { generateDialplanXml }    from '../utils/xmlGenerator.js';
 import { eslCommand, verifyExtensionLoaded } from './eslService.js';
@@ -74,7 +75,8 @@ async function runStep(report, name, fn) {
 
 // ── Audio validation ──────────────────────────────────────────────────────────
 
-async function validateAudioFiles(graph) {
+// Exported for unit testing (R3). Internal callers use it unchanged.
+export async function validateAudioFiles(graph) {
   const issues = [];
   const nodes  = graph.nodes || {};
 
@@ -85,6 +87,13 @@ async function validateAudioFiles(graph) {
     if (node.audio_url)        uris.push({ field: 'audio_url',        uri: node.audio_url });
     if (node.play_audio_url)   uris.push({ field: 'play_audio_url',   uri: node.play_audio_url });
     if (node.prompt_audio_url) uris.push({ field: 'prompt_audio_url', uri: node.prompt_audio_url });
+    // R3 — configurable Gather retry-prompt slots (present only on new-mode
+    // gather nodes). Reuses the same /media/ existence check as above; only
+    // fields actually present in the graph are inspected.
+    if (node.no_input_audio_url)              uris.push({ field: 'no_input_audio_url',              uri: node.no_input_audio_url });
+    if (node.invalid_length_audio_url)        uris.push({ field: 'invalid_length_audio_url',        uri: node.invalid_length_audio_url });
+    if (node.invalid_option_audio_url)        uris.push({ field: 'invalid_option_audio_url',        uri: node.invalid_option_audio_url });
+    if (node.max_attempts_exceeded_audio_url) uris.push({ field: 'max_attempts_exceeded_audio_url', uri: node.max_attempts_exceeded_audio_url });
 
     for (const { field, uri } of uris) {
       if (!uri.startsWith('/media/')) continue;
@@ -126,6 +135,33 @@ async function ensureDirs() {
 
 // ── Deploy Lua executor ───────────────────────────────────────────────────────
 
+// Narrow, file-level group ownership for a single generated artifact.
+//
+// When FS_GID is configured (non-root FreeSWITCH), set ONLY this file's group
+// to FS_GID — preserving its owner — so the FreeSWITCH process (a member of
+// that group) can read the 0640 executor. This is deliberately file-scoped:
+// it never touches scriptDir or any other file, and never recurses.
+//
+// FS_GID unset → no-op (ownership enforcement not configured). A failure
+// (e.g. the backend is not permitted to change the group, as when the Docker
+// supplementary group is missing) is non-fatal but surfaced as an actionable
+// warning — we never silently claim the group was applied when it was not.
+async function applyFsGroup(filePath) {
+  const gid = fsConfig.fsGid;
+  if (gid == null) return; // FS_GID not configured
+  try {
+    const st = await fs.stat(filePath);
+    await fs.chown(filePath, st.uid, gid); // keep owner, change group only
+  } catch (err) {
+    console.warn(
+      `[deploymentEngine] FS_GID group ownership NOT applied to ${filePath} ` +
+      `(FS_GID=${gid}): ${err.message}. FreeSWITCH may be unable to read this ` +
+      `file until its group is corrected — ensure the backend process is a ` +
+      `member of gid ${gid} (Docker: add it as a supplementary group).`
+    );
+  }
+}
+
 async function deployLuaExecutor() {
   const luaContent = generateIvrExecutorLua({
     apiBase:   config.freeswitch?.apiUrl || `http://127.0.0.1:${config.port}`,
@@ -142,6 +178,10 @@ async function deployLuaExecutor() {
   // the embedded API key.  Requires the freeswitch process to run as a user that
   // owns or is in the group for this file (the default on Debian FreeSWITCH packages).
   await fs.chmod(luaPath, 0o640).catch(() => {});
+
+  // File-level group ownership (no-op unless FS_GID is configured). Target is
+  // exactly this generated Lua file — never scriptDir, never recursive.
+  await applyFsGroup(luaPath);
 
   return luaPath;
 }
@@ -244,7 +284,9 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
       const graph = typeof flow.published_graph === 'string'
         ? JSON.parse(flow.published_graph)
         : flow.published_graph;
-      const result = await validateGraph(graph, tenantId);
+      // The version was published already: rules added after it was published are
+      // reported as warnings, not a refusal (validateGraph alreadyPublished).
+      const result = await validateGraph(graph, tenantId, { alreadyPublished: true });
       if (!result.valid) {
         throw new Error('Graph validation failed: ' + result.errors.join('; '));
       }
@@ -297,7 +339,7 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
           // ESL offline is a warning, not a fatal error
           // (files are deployed; dialplan will load on next FS restart)
           eslConnected = false;
-          report.warnings.push('ESL reloadxml skipped (ESL not connected): ' + eslErr.message);
+          report.warnings.push('Configuration reload skipped (engine not connected): ' + eslErr.message);
         }
       });
     });
@@ -328,14 +370,14 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
 
         if (unloaded.length > 0) {
           throw new Error(
-            `Deployed files were written but FreeSWITCH did not load the extension${unloaded.length > 1 ? 's' : ''} ` +
+            `Deployed files were written but SIPCommunication did not load the extension${unloaded.length > 1 ? 's' : ''} ` +
             `(${unloaded.join(', ')}). Check dialplan/default.xml's include pattern on this box — ` +
             `run GET /deployment/diagnostics to see the resolved include chain.`
           );
         }
       });
     } else {
-      report.warnings.push('Extension-load verification skipped (ESL not connected) — files are deployed but not confirmed live.');
+      report.warnings.push('Extension-load verification skipped (engine not connected) — files are deployed but not confirmed live.');
     }
 
     // 9. Update deployment cache on ivr_flows + insert history row

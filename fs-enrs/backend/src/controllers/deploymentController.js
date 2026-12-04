@@ -12,6 +12,10 @@ import { asyncHandler } from '../middleware/asyncHandler.js';
 import { query }        from '../db/pool.js';
 import { config }       from '../config/index.js';
 import { fsPathService }         from '../services/freeSwitchPathService.js';
+import {
+  deleteMediaSafely, DependencyCheckError, blockedDeleteBody, dependencyFailureBody,
+  deployMediaLocked, importScannedFileLocked, mediaGuardErrorResponse,
+} from '../services/mediaDependencyService.js';
 import { deployFlow, redeployAll, getDeploymentHistory, previewDeployment }
                                  from '../services/deploymentEngine.js';
 import { runDiagnostics, pingEsl, reloadXml, disableLegacyExtension }
@@ -155,12 +159,14 @@ export const scanAudio = asyncHandler(async (req, res) => {
       const stat = await fs.stat(filePath);
       const meta = await parseWavMetadata(filePath);
 
-      const { rows: [record] } = await query(
+      // Insert under the shared media lock, re-verifying the file still exists
+      // (a concurrent delete may have just moved it to quarantine).
+      const record = await importScannedFileLocked(filePath, async (tq) => (await tq(
         `INSERT INTO media_files
            (type, name, path_or_uri, fs_path, size_bytes, category,
             description, is_deployed, deployed_at, duration_sec, tenant_id)
          VALUES ('PROMPT', $1, $2, $2, $3, 'general',
-                 'Auto-imported from FreeSWITCH sound directory',
+                 'Auto-imported from SIPCommunication sound directory',
                  true, now(), $4, $5)
          ON CONFLICT DO NOTHING
          RETURNING *`,
@@ -171,7 +177,7 @@ export const scanAudio = asyncHandler(async (req, res) => {
           meta.duration_sec,
           req.user?.tenantId || null,
         ]
-      );
+      )).rows[0], { expectedSize: stat.size });
 
       if (record) {
         imported.push(record);
@@ -244,9 +250,10 @@ export const uploadAudio = asyncHandler(async (req, res) => {
   let deployResult = null;
   let deployError  = null;
   try {
-    deployResult = await copyToFreeSwitch(record.id, req.file.path, req.file.filename);
+    deployResult = await copyToFreeSwitch(record, req.file.path, req.file.filename);
+    if (!deployResult) throw new Error('Media was deleted before it could be deployed');
   } catch (err) {
-    deployError = err.message;
+    deployError = mediaGuardErrorResponse(err)?.body.message || err.message;
     console.error(`[audio-upload] FS copy failed for media_file ${record.id}: ${err.message}`);
     // Persist error so the UI can surface it without requiring a re-upload
     await query(
@@ -263,7 +270,7 @@ export const uploadAudio = asyncHandler(async (req, res) => {
 
   const status  = deployError ? 207 : 201; // 207 = partial success
   const message = deployError
-    ? `File saved to database but FreeSWITCH copy failed: ${deployError}. Use "Deploy" button to retry.`
+    ? `File saved to database but SIPCommunication copy failed: ${deployError}. Use "Deploy" button to retry.`
     : 'Upload and deploy successful';
 
   res.status(status).json({ file: fresh || record, deploy: deployResult, deployError, message });
@@ -281,7 +288,8 @@ export const deployAudio = asyncHandler(async (req, res) => {
   if (!record) return res.status(404).json({ error: 'Audio file not found' });
   if (!record.path_or_uri) return res.status(400).json({ error: 'No source file path on record' });
 
-  const result = await copyToFreeSwitch(record.id, record.path_or_uri, path.basename(record.path_or_uri));
+  const result = await copyToFreeSwitch(record, record.path_or_uri, path.basename(record.path_or_uri));
+  if (!result) return res.status(404).json({ error: 'Audio file not found' });   // deleted meanwhile
   res.json(result);
 });
 
@@ -313,20 +321,23 @@ export const streamAudio = asyncHandler(async (req, res) => {
 
 /** DELETE /deployment/audio/:id */
 export const deleteAudio = asyncHandler(async (req, res) => {
-  // Tenant isolation: only allow deleting files owned by this tenant or shared system files.
-  const { rows: [record] } = await query(
-    `UPDATE media_files SET deleted_at = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($2::int IS NULL OR tenant_id = $2 OR tenant_id IS NULL)
-     RETURNING *`,
-    [req.params.id, effectiveTenantId(req)]
-  );
-  if (!record) return res.status(404).json({ error: 'Not found' });
-
-  // Clean up FS copy (best-effort, don't fail the response)
-  if (record.fs_path) {
-    fs.unlink(record.fs_path).catch(() => {});
+  // Tenant isolation: only allow deleting files owned by this tenant or shared
+  // system files (unchanged rule). Same guarded delete as the Media Library:
+  // 409 while referenced, 503 (nothing deleted) if the check cannot run.
+  let result;
+  try {
+    result = await deleteMediaSafely({
+      id:                req.params.id,
+      tenantId:          effectiveTenantId(req),
+      allowSystemShared: true,
+      correlationId:     req.headers['x-request-id'] ?? null,
+    });
+  } catch (err) {
+    if (err instanceof DependencyCheckError) return res.status(503).json(dependencyFailureBody(err));
+    throw err;
   }
+  if (result.status === 'not_found') return res.status(404).json({ error: 'Not found' });
+  if (result.status === 'blocked')   return res.status(409).json(blockedDeleteBody(result));
 
   res.status(204).end();
 });
@@ -338,10 +349,12 @@ export const listFlowStatus = asyncHandler(async (req, res) => {
   const { rows } = await query(
     `SELECT f.flow_uuid, f.name, f.last_deployed_at,
             f.last_deployment_status, f.last_deployed_version,
+            f.tenant_id, t.name AS tenant_name,
             v.version_number AS latest_version,
             COUNT(en.id)::int AS bound_number_count,
             ARRAY_AGG(en.number) FILTER (WHERE en.id IS NOT NULL) AS bound_numbers
      FROM ivr_flows f
+     LEFT JOIN tenants t ON t.id = f.tenant_id
      LEFT JOIN ivr_flow_versions v ON v.ivr_flow_id = f.id
        AND v.version_number = (
          SELECT MAX(v2.version_number) FROM ivr_flow_versions v2
@@ -352,25 +365,49 @@ export const listFlowStatus = asyncHandler(async (req, res) => {
      WHERE f.deleted_at IS NULL
        AND ($1::int IS NULL OR f.tenant_id = $1)
      GROUP BY f.flow_uuid, f.name, f.last_deployed_at,
-              f.last_deployment_status, f.last_deployed_version, v.version_number
+              f.last_deployment_status, f.last_deployed_version, v.version_number,
+              f.tenant_id, t.name
      ORDER BY f.name`,
     [effectiveTenantId(req)]
   );
   res.json({ flows: rows });
 });
 
+const FLOW_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Tenant to deploy/preview a flow under.
+//   SUPER_ADMIN, no tenant selected ("All Tenants"): the flow's OWN tenant, so the
+//     deploy uses that tenant's bindings and validation. null if the flow does not
+//     exist (or has no tenant).
+//   SUPER_ADMIN with a tenant selected: that tenant only (unchanged).
+//   Every other role: the token tenant (unchanged).
+async function deployScopeTenantId(req, flowUuid) {
+  const tenantId = effectiveTenantId(req);
+  if (tenantId !== null || req.user?.role !== 'SUPER_ADMIN') return tenantId;
+  if (!FLOW_UUID_RE.test(flowUuid)) return null;
+  const { rows: [flow] } = await query(
+    `SELECT tenant_id FROM ivr_flows WHERE flow_uuid = $1 AND deleted_at IS NULL`,
+    [flowUuid]
+  );
+  return flow?.tenant_id ?? null;
+}
+
 /** GET /deployment/flows/:uuid/preview */
 export const previewDeploy = asyncHandler(async (req, res) => {
-  const preview = await previewDeployment(req.params.uuid, effectiveTenantId(req));
+  const preview = await previewDeployment(req.params.uuid, await deployScopeTenantId(req, req.params.uuid));
   if (!preview) return res.status(404).json({ error: 'Flow not found or not published' });
   res.json(preview);
 });
 
 /** POST /deployment/flows/:uuid/deploy */
 export const triggerDeploy = asyncHandler(async (req, res) => {
+  const tenantId = await deployScopeTenantId(req, req.params.uuid);
+  if (tenantId === null && req.user?.role === 'SUPER_ADMIN') {
+    return res.status(404).json({ error: 'Flow not found' });
+  }
   const report = await deployFlow(req.params.uuid, {
     deployedBy: req.user.id,
-    tenantId:   effectiveTenantId(req),
+    tenantId,
   });
   const status = report.status === 'success' ? 200 : 422;
   res.status(status).json(report);
@@ -436,27 +473,26 @@ export const disableLegacyExtensionRoute = asyncHandler(async (req, res) => {
     return res.status(400).json({ error: 'file and extension_name are required' });
   }
   const { dir } = await fsPathService.detectDialplanTargetDir();
-  const result = await disableLegacyExtension(dir, file, extension_name);
+  // R1 A3: the actor is recorded in the configuration audit log (refusals included).
+  const result = await disableLegacyExtension(dir, file, extension_name, { userId: req.user?.id ?? null, tenantId: req.user?.tenantId ?? null });
   res.json(result);
 });
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-async function copyToFreeSwitch(mediaId, srcPath, filename) {
+async function copyToFreeSwitch(record, srcPath, filename) {
   const destDir  = fsPathService.getEnrsSoundDir();
   const destPath = path.join(destDir, path.basename(filename));
 
-  await fs.mkdir(destDir, { recursive: true });
-  await fs.copyFile(srcPath, destPath);
-  await fs.chmod(destPath, 0o644).catch(() => {});
-
-  // Update DB
-  await query(
-    `UPDATE media_files
-     SET fs_path = $2, is_deployed = true, deployed_at = now()
-     WHERE id = $1`,
-    [mediaId, destPath]
-  );
+  // Copy + fs_path update under the shared media lock (a concurrent delete
+  // either completes first — nothing is copied — or waits for us).
+  const deployed = await deployMediaLocked(record, path.basename(filename), async () => {
+    await fs.mkdir(destDir, { recursive: true });
+    await fs.copyFile(srcPath, destPath);
+    await fs.chmod(destPath, 0o644).catch(() => {});
+    return destPath;
+  });
+  if (!deployed) return null;
 
   return {
     ok:       true,

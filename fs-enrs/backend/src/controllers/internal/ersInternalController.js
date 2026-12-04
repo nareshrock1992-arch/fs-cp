@@ -3,10 +3,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { emitInternal } from '../../services/socketService.js';
+import { ersConfigTenant, ersIncidentTenant, ersQueueTenant } from '../../services/eventTenant.js';
 import { getConferenceMemberCount } from '../../services/eslService.js';
 import { startRingAll, lookupCallerIdentity } from '../../services/ersRingService.js';
 import { resolveConferenceRoom, getConferenceProfile } from '../../services/conferenceManager.js';
 import { config } from '../../config/index.js';
+import { uniqueByDialTarget } from '../../services/contactIdentity.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
 
@@ -87,7 +89,8 @@ async function resolveResponders(configId, tier) {
     ...groupRows.map(r => r.mobile_number),
   ]);
 
-  if (merged.size > 0) return [...merged].sort();
+  // A number written two ways ("+966 50…" / "+96650…") is still one responder.
+  if (merged.size > 0) return uniqueByDialTarget([...merged].sort(), (n) => n).kept;
 
   // Legacy fallback — old configs that used direct group FK columns
   const ersGroupCol  = `${tier}_ers_group_id`;
@@ -345,7 +348,7 @@ export const ersCreateIncident = asyncHandler(async (req, res) => {
     conference_room:  d.conference_room,
     group_type:       d.group_type,
     status:           d.status,
-  });
+  }, ersConfigTenant(d.configuration_id));
 
   res.status(201).json({
     incident_id:   incident.id,
@@ -558,7 +561,7 @@ export const ersUpdateResponder = asyncHandler(async (req, res) => {
     joined_at:        d.joined_at,
     joined_via:       d.joined_via,
     role:             d.role,
-  });
+  }, ersIncidentTenant(uuid));
 
   res.json({ ok: true });
 });
@@ -756,7 +759,7 @@ export const ersLogObserver = asyncHandler(async (req, res) => {
     incident_uuid:   uuid,
     observer_number: d.observer_number,
     joined_via:      d.joined_via,
-  });
+  }, ersIncidentTenant(uuid));
 
   res.json({ ok: true });
 });
@@ -1126,11 +1129,15 @@ export const ersOverflowEnqueue = asyncHandler(async (req, res) => {
 
   const result = await withTransaction(async tq => {
     const incidentUuid = uuidv4();
+    // tenant_id comes from the configuration (no logged-in user on the call path),
+    // like the ring-all and classic incident inserts; without it the incident is
+    // invisible to the tenant's reports and lists.
     const { rows: [incident] } = await tq(
       `INSERT INTO ers_incidents
-         (incident_uuid, ers_configuration_id, status, caller_number, caller_name,
+         (incident_uuid, ers_configuration_id, tenant_id, status, caller_number, caller_name,
           group_type, started_at, queued_at)
-       VALUES ($1, $2, 'QUEUED', $3, $4, 'primary', now(), now())
+       VALUES ($1, $2, (SELECT tenant_id FROM ers_configurations WHERE id = $2), 'QUEUED', $3, $4,
+               'primary', now(), now())
        RETURNING id, incident_uuid`,
       [incidentUuid, d.configuration_id, d.caller_number, d.caller_name ?? null]
     );
@@ -1167,7 +1174,7 @@ export const ersOverflowEnqueue = asyncHandler(async (req, res) => {
     action:           'enqueued',
     queue_id:         result.queueRow.id,
     position:         result.queueRow.position,
-  });
+  }, ersQueueTenant(result.queueRow.id));
 
   res.status(201).json({
     success:       true,
@@ -1204,7 +1211,7 @@ export const ersOverflowCancel = asyncHandler(async (req, res) => {
     );
   });
 
-  emitInternal('enrs::ers_queue_changed', { action: 'cancelled', queue_id: queueId });
+  emitInternal('enrs::ers_queue_changed', { action: 'cancelled', queue_id: queueId }, ersQueueTenant(queueId));
   res.json({ success: true });
 });
 
@@ -1316,7 +1323,7 @@ export const ersOverflowPoll = asyncHandler(async (req, res) => {
     action:           'promoted',
     queue_id:         entry.id,
     tier:             freedTier,
-  });
+  }, ersQueueTenant(entry.id));
 
   res.json({
     success:         true,
