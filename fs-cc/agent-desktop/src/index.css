@@ -6,17 +6,56 @@
 /* Light mode is the default (:root).  Dark mode overrides via .dark on <html>. */
 
 :root {
+  /* Values mirror frontend/src/index.css (the FS-CC design-token source of
+     truth) so Admin and Agent Desktop share one palette. */
   /* Surfaces */
-  --panel-bg:      248 250 255;   /* #F8FAFF */
+  --panel-bg:      243 246 250;   /* #F3F6FA */
   --panel-surface: 255 255 255;   /* #FFFFFF */
-  --panel-raised:  238 242 255;   /* #EEF2FF */
-  --panel-border:  209 217 238;   /* #D1D9EE */
-  --panel-accent:   59 130 246;   /* #3B82F6 */
+  --panel-raised:  238 242 247;   /* #EEF2F7 */
+  --panel-border:  220 228 237;   /* #DCE4ED */
+  --panel-accent:   37 99 235;    /* #2563EB */
 
   /* Text */
-  --ink:       15  23  42;        /* #0F172A */
-  --ink-dim:   71  85 105;        /* #475569 */
-  --ink-faint: 148 163 184;       /* #94A3B8 */
+  --ink:       23  35  52;        /* #172334 */
+  --ink-dim:   82  97 118;        /* #526176 */
+  --ink-faint: 102 117 138;       /* #66758A  ≥4.5:1 (was #94A3B8, 2.6:1) */
+
+  /* ── FS-CC canonical design tokens (shared with Admin) ───────────────── */
+  --brand-navy:     20 38 61;     /* #14263D */
+  --primary:        37 99 235;    /* #2563EB  FS-CC blue */
+  --primary-hover:  30 79 181;    /* #1E4FB5 */
+  --success:        18 128 92;    /* #12805C */
+  --warning:       180 83 9;      /* #B45309 */
+  --danger:        196 43 43;     /* #C42B2B */
+  --info:           37 89 199;    /* #2559C7 */
+  --focus:          37 99 235;    /* #2563EB */
+
+  --bg:            243 246 250;   /* = panel-bg   */
+  --surface:       255 255 255;   /* = panel-surface */
+  --surface-2:     238 242 247;   /* = panel-raised */
+  --surface-raised:247 249 252;
+  --border:        220 228 237;   /* = panel-border */
+  --border-strong: 197 208 221;
+
+  --text-primary:   23 35 52;
+  --text-secondary: 82 97 118;
+  --text-muted:    102 117 138;
+  --text-disabled: 154 166 181;
+
+  /* Contact-center status colours (text-safe on white; dark overrides below) */
+  --status-available:  18 128 92;
+  --status-oncall:     37 89 199;
+  --status-ringing:   180 83 9;
+  --status-onbreak:   109 63 196;
+  --status-loggedout: 102 117 138;
+  --status-waiting:   180 83 9;
+  --status-abandoned: 196 43 43;
+  --status-noanswer:  194 65 12;
+  --status-error:     196 43 43;
+
+  /* Solid call-action buttons with white text (≥4.5:1 in both themes) */
+  --btn-call:         18 128 92;    /* #12805C */
+  --btn-danger:      196 43 43;     /* #C42B2B */
 }
 
 .dark {
@@ -30,7 +69,44 @@
   /* Text */
   --ink:       232 236 246;       /* #E8ECF6 */
   --ink-dim:   139 153 184;       /* #8B99B8 */
-  --ink-faint:  76  90 120;       /* #4C5A78 */
+  --ink-faint: 133 146 172;       /* #8592AC  (was #4C5A78, unreadable) */
+
+  /* ── FS-CC canonical tokens — dark overrides ─────────────────────────── */
+  --brand-navy:     20 38 61;
+  --primary:        37 99 235;    /* #2563EB */
+  --primary-hover:  30 79 181;
+  --success:        52 195 145;   /* #34C391 */
+  --warning:       240 164 58;    /* #F0A43A */
+  --danger:        240 106 106;   /* #F06A6A */
+  --info:          108 155 242;   /* #6C9BF2 */
+  --focus:          96 165 250;
+
+  --bg:             6 11 23;
+  --surface:       11 18 32;
+  --surface-2:     17 27 46;
+  --surface-raised:17 27 46;
+  --border:        28 42 66;
+  --border-strong: 42 58 86;
+
+  --text-primary:  232 236 246;
+  --text-secondary:139 153 184;
+  --text-muted:    133 146 172;
+  --text-disabled: 100 112 138;
+
+  /* Status colours — brighter tints so dots AND text stay legible on dark. */
+  --status-available:  52 195 145;
+  --status-oncall:    108 155 242;
+  --status-ringing:   240 164 58;
+  --status-onbreak:   169 139 240;
+  --status-loggedout: 140 153 176;
+  --status-waiting:   240 164 58;
+  --status-abandoned: 240 106 106;
+  --status-noanswer:  242 138 74;
+  --status-error:     240 106 106;
+
+  /* Dark theme keeps the darker solids: the bright status tints are too light for white text */
+  --btn-call:         18 128 92;
+  --btn-danger:      196 43 43;
 }
 
 /* ─── Base ─────────────────────────────────────────────────────────────────── */
@@ -84,3 +160,7 @@
            focus:outline-none focus:border-brand transition-colors;
   }
 }
+
+/* font-mono — single typeface: numeric cells keep column alignment through
+   tabular figures rather than a separate monospace font. */
+.font-mono { font-variant-numeric: tabular-nums; letter-spacing: -0.005em; }

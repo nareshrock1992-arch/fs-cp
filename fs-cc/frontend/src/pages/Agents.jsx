@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Pencil, Trash2, Search, KeyRound, Users, CheckCircle2, XCircle } from 'lucide-react';
-import { Agents as AgentsApi } from '../api/client.js';
+import { Agents as AgentsApi, Telephony as TelephonyApi } from '../api/client.js';
 import { useAuth } from '../hooks/useAuth.js';
 import { useSocketEvent } from '../api/socket.js';
 import Panel from '../components/Panel.jsx';
 import Modal from '../components/Modal.jsx';
 import StatusLamp from '../components/StatusLamp.jsx';
+import PhoneStatus from '../components/PhoneStatus.jsx';
+import { applyPhoneEvent } from '../lib/phoneStatus.js';
 import EmptyState from '../components/EmptyState.jsx';
 import { FormField, inputClass, buttonPrimary, buttonSecondary } from '../components/form.jsx';
 
@@ -14,7 +16,13 @@ const EMPTY_FORM = {
   // Structured contact fields — backend builds the full contact string server-side.
   // agentType: 'internal' → extension field shown; 'gateway' → gateway + destination shown.
   agentType: 'internal', extension: '', gateway: '', destination: '',
-  maxNoAnswer: 3, wrapUpTime: 20, rejectDelayTime: 2, busyDelayTime: 60
+  // FreeSWITCH mod_callcenter agent type — DISTINCT from agentType (endpoint kind).
+  fsAgentType: 'callback',
+  // Per-agent ring timeout (seconds). '' = no override (backward compatible).
+  ringTimeout: '',
+  // Browser phone (CP3). Only shown/sent when the installation's TELEPHONY_MODE allows it.
+  webrtcEnabled: false,
+  maxNoAnswer: 3, wrapUpTime: 20, rejectDelayTime: 2, busyDelayTime: 60, noAnswerDelayTime: 10
 };
 
 const STATUS_OPTIONS = ['Available', 'On Break', 'Logged Out'];
@@ -41,6 +49,13 @@ export default function Agents() {
   const [form,      setForm]      = useState(EMPTY_FORM);
   const [saving,    setSaving]    = useState(false);
   const [formError, setFormError] = useState(null);
+  // Customer telephony mode; null until loaded. Unknown/failed = browser phone hidden.
+  const [telephony, setTelephony] = useState(null);
+  const webrtcAvailable = telephony?.webrtc_available === true;
+
+  useEffect(() => {
+    TelephonyApi.config().then(setTelephony).catch(() => setTelephony(null));
+  }, []);
 
   // ── PIN modal ───────────────────────────────────────────────────────────────
   const [pinModal,     setPinModal]     = useState(false);
@@ -78,6 +93,9 @@ export default function Agents() {
   }, []);
   useSocketEvent('agent:state',  onAgentEvent);
   useSocketEvent('agent:status', onAgentEvent);
+  // Browser-phone status changes live (registered / reconnecting / offline).
+  const onPhoneEvent = useCallback((evt) => setAgents((prev) => applyPhoneEvent(prev, evt)), []);
+  useSocketEvent('agent:phone', onPhoneEvent);
   useSocketEvent('agent:update', load);
 
   const filtered = useMemo(() => {
@@ -95,7 +113,9 @@ export default function Agents() {
 
   function openCreate() {
     setEditingId(null);
-    setForm(EMPTY_FORM);
+    // FREESWITCH_WEBRTC: new internal agents start with the browser phone ticked.
+    // HYBRID: the administrator chooses per agent (starts unticked).
+    setForm({ ...EMPTY_FORM, webrtcEnabled: telephony?.mode === 'FREESWITCH_WEBRTC' });
     setFormError(null);
     setModalOpen(true);
   }
@@ -130,10 +150,14 @@ export default function Agents() {
       extension,
       gateway,
       destination,
+      fsAgentType:     agent.fs_agent_type || 'callback',
+      ringTimeout:     agent.ring_timeout ?? '',
+      webrtcEnabled:   agent.webrtc_enabled === true,
       maxNoAnswer:     agent.max_no_answer,
       wrapUpTime:      agent.wrap_up_time,
       rejectDelayTime: agent.reject_delay_time,
       busyDelayTime:   agent.busy_delay_time,
+      noAnswerDelayTime: agent.no_answer_delay_time ?? 10,
     });
     setFormError(null);
     setModalOpen(true);
@@ -141,13 +165,27 @@ export default function Agents() {
 
   async function handleSave(e) {
     e.preventDefault();
+    // Client-side validation mirrors the backend (validateAgentConfig) — no
+    // silent conversion. The backend remains authoritative.
+    const rt = form.ringTimeout;
+    if (rt !== '' && rt !== null && rt !== undefined) {
+      const n = Number(rt);
+      if (!Number.isInteger(n) || n < 1 || n > 600) {
+        setFormError('Ring Timeout must be an integer between 1 and 600 seconds, or left blank for no override.');
+        return;
+      }
+    }
     setSaving(true);
     setFormError(null);
     try {
+      // The browser-phone setting is only sent when the installation allows it and
+      // the agent is internal; otherwise the backend keeps (or defaults) its value.
+      const { webrtcEnabled, ...rest } = form;
+      const payload = webrtcAvailable && form.agentType === 'internal' ? { ...rest, webrtcEnabled } : rest;
       if (editingId) {
-        await AgentsApi.update(editingId, form);
+        await AgentsApi.update(editingId, payload);
       } else {
-        await AgentsApi.create(form);
+        await AgentsApi.create(payload);
       }
       setModalOpen(false);
       await load();
@@ -159,7 +197,7 @@ export default function Agents() {
   }
 
   async function handleDelete(agentId) {
-    if (!window.confirm(`Remove agent ${agentId}? This also removes it from FreeSWITCH.`)) return;
+    if (!window.confirm(`Remove agent ${agentId}? This also removes it from SIPCommunication.`)) return;
     await AgentsApi.remove(agentId);
     await load();
   }
@@ -226,7 +264,7 @@ export default function Agents() {
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3 flex-wrap">
           <div className="relative">
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-ink-faint" />
+            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -241,13 +279,13 @@ export default function Agents() {
                 <span className="h-1.5 w-1.5 rounded-full bg-lamp-available" />
                 {availableCount}
               </span>
-              <span className="text-gray-300 dark:text-panel-border">·</span>
+              <span className="text-ink-disabled dark:text-panel-border">·</span>
               <span className="flex items-center gap-1 text-blue-600 dark:text-lamp-break font-semibold">
                 <span className="h-1.5 w-1.5 rounded-full bg-lamp-break" />
                 {breakCount}
               </span>
-              <span className="text-gray-300 dark:text-panel-border">·</span>
-              <span className="flex items-center gap-1 text-gray-500 dark:text-ink-faint font-semibold">
+              <span className="text-ink-disabled dark:text-panel-border">·</span>
+              <span className="flex items-center gap-1 text-ink-dim dark:text-ink-faint font-semibold">
                 <span className="h-1.5 w-1.5 rounded-full bg-lamp-loggedout" />
                 {outCount}
               </span>
@@ -287,7 +325,7 @@ export default function Agents() {
             icon={Users}
             title={agents.length === 0 ? 'No agents yet' : 'No agents match your search'}
             body={agents.length === 0
-              ? 'Agents sync from FreeSWITCH automatically when the backend starts, or add one manually.'
+              ? 'Agents sync from SIPCommunication automatically when the backend starts, or add one manually.'
               : 'Try adjusting your search term.'}
             action={agents.length === 0 && isAdmin
               ? <button onClick={openCreate} className="btn-primary"><Plus size={14} /> Add Agent</button>
@@ -296,10 +334,10 @@ export default function Agents() {
         )}
 
         {!loading && !error && filtered.length > 0 && (
-          <table className="w-full text-sm">
+          <table className="data-table">
             <thead>
-              <tr className="border-b border-gray-100 dark:border-panel-border text-left">
-                <th className="th rounded-tl-xl">Agent</th>
+              <tr className="border-b border-border dark:border-panel-border text-left">
+                <th className="th">Agent</th>
                 <th className="th">Extension</th>
                 <th className="th hidden md:table-cell">Contact</th>
                 <th className="th">Status</th>
@@ -310,31 +348,31 @@ export default function Agents() {
             <tbody>
               {filtered.map((a) => (
                 <tr key={a.agent_id}
-                    className="border-b border-gray-50 dark:border-panel-border/60 last:border-0
-                               hover:bg-gray-50 dark:hover:bg-panel-raised/30 transition-colors align-middle">
+                    className="border-b border-border dark:border-panel-border/60 last:border-0
+                               hover:bg-surface-2 dark:hover:bg-panel-raised/30 transition-colors align-middle">
 
                   {/* Agent name + ID */}
-                  <td className="px-4 py-3">
+                  <td className="td">
                     <div className="flex items-center gap-3">
                       <div className="h-8 w-8 rounded-lg bg-brand/10 dark:bg-brand/20 flex items-center justify-center shrink-0
                                       text-brand dark:text-brand-light text-xs font-bold">
                         {(a.full_name?.[0] || '?').toUpperCase()}
                       </div>
                       <div>
-                        <p className="font-semibold text-gray-800 dark:text-ink">{a.full_name}</p>
-                        <p className="text-[11px] text-gray-400 dark:text-ink-faint font-mono">{a.agent_id}</p>
+                        <p className="font-semibold text-ink">{a.full_name}</p>
+                        <p className="text-[0.6875rem] text-ink-faint font-mono">{a.agent_id}</p>
                       </div>
                     </div>
                   </td>
 
-                  <td className="px-4 py-3 font-mono tnum text-gray-500 dark:text-ink-dim">{a.avaya_extension}</td>
+                  <td className="td font-mono tnum text-ink-dim">{a.avaya_extension}</td>
 
-                  <td className="px-4 py-3 font-mono text-xs text-gray-400 dark:text-ink-faint truncate max-w-[200px] hidden md:table-cell">
+                  <td className="td font-mono text-xs text-ink-faint truncate max-w-[200px] hidden md:table-cell">
                     {a.contact}
                   </td>
 
                   {/* Status */}
-                  <td className="px-4 py-3">
+                  <td className="td">
                     {canChangeState ? (() => {
                       const sc = STATUS_SELECT[a.status] ?? STATUS_SELECT['Logged Out'];
                       return (
@@ -348,7 +386,7 @@ export default function Agents() {
                                         transition-colors cursor-pointer ${sc.cls}`}
                           >
                             {STATUS_OPTIONS.map((s) => (
-                              <option key={s} value={s} className="dark:bg-panel-surface bg-white text-gray-800 dark:text-ink">{s}</option>
+                              <option key={s} value={s} className="dark:bg-panel-surface bg-white text-ink">{s}</option>
                             ))}
                           </select>
                         </div>
@@ -356,18 +394,19 @@ export default function Agents() {
                     })() : (
                       <StatusLamp status={a.status} variant="badge" />
                     )}
+                    <PhoneStatus status={a.phone_status} className="mt-1 flex" />
                   </td>
 
                   {/* PIN */}
-                  <td className="px-4 py-3">
+                  <td className="td">
                     {a.pin_hash ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold
+                      <span className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold
                                        text-emerald-600 dark:text-lamp-available">
                         <CheckCircle2 size={12} /> Set
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold
-                                       text-gray-400 dark:text-ink-faint">
+                      <span className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold
+                                       text-ink-faint">
                         <XCircle size={12} /> Not set
                       </span>
                     )}
@@ -375,13 +414,13 @@ export default function Agents() {
 
                   {/* Actions */}
                   {isAdmin && (
-                    <td className="px-4 py-3">
+                    <td className="td">
                       <div className="flex justify-end gap-1">
                         <button
                           onClick={() => openPinModal(a)}
                           title="Set Agent Desktop PIN"
                           aria-label="Set PIN"
-                          className="p-1.5 rounded-lg text-gray-400 dark:text-ink-faint
+                          className="p-1.5 rounded-lg text-ink-faint
                                      hover:text-blue-600 dark:hover:text-lamp-break
                                      hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors"
                         >
@@ -390,16 +429,16 @@ export default function Agents() {
                         <button
                           onClick={() => openEdit(a)}
                           aria-label="Edit agent"
-                          className="p-1.5 rounded-lg text-gray-400 dark:text-ink-faint
-                                     hover:text-gray-700 dark:hover:text-ink
-                                     hover:bg-gray-100 dark:hover:bg-panel-raised transition-colors"
+                          className="p-1.5 rounded-lg text-ink-faint
+                                     hover:text-ink dark:hover:text-ink
+                                     hover:bg-surface-2 dark:hover:bg-panel-raised transition-colors"
                         >
                           <Pencil size={14} />
                         </button>
                         <button
                           onClick={() => handleDelete(a.agent_id)}
                           aria-label="Delete agent"
-                          className="p-1.5 rounded-lg text-gray-400 dark:text-ink-faint
+                          className="p-1.5 rounded-lg text-ink-faint
                                      hover:text-lamp-alert hover:bg-lamp-alert/10 transition-colors"
                         >
                           <Trash2 size={14} />
@@ -434,8 +473,8 @@ export default function Agents() {
               <p className="text-sm text-lamp-alert">{formError}</p>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-x-4">
-            <FormField label="Agent ID" hint="FreeSWITCH agent name, e.g. Agent_1001@default">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4">
+            <FormField label="Agent ID" hint="SIPCommunication agent name, e.g. Agent_1001@default">
               <input
                 required
                 disabled={Boolean(editingId)}
@@ -463,7 +502,7 @@ export default function Agents() {
                 placeholder="5001"
               />
             </FormField>
-            <FormField label="Endpoint Type" hint="How FreeSWITCH dials this agent">
+            <FormField label="Endpoint Type" hint="How SIPCommunication dials this agent (SIP extension vs gateway)">
               <select
                 value={form.agentType}
                 onChange={(e) => setForm({ ...form, agentType: e.target.value, extension: '', gateway: '', destination: '' })}
@@ -471,6 +510,16 @@ export default function Agents() {
               >
                 <option value="internal">Internal (SIP extension)</option>
                 <option value="gateway">Gateway (SIP trunk)</option>
+              </select>
+            </FormField>
+            <FormField label="SIPCommunication Agent Type" hint="Agent type — separate from Endpoint Type. Callback is the standard mode.">
+              <select
+                value={form.fsAgentType}
+                onChange={(e) => setForm({ ...form, fsAgentType: e.target.value })}
+                className={inputClass}
+              >
+                <option value="callback">Callback</option>
+                <option value="uuid-standby">UUID Standby</option>
               </select>
             </FormField>
             {form.agentType === 'internal' && (
@@ -485,9 +534,21 @@ export default function Agents() {
                 />
               </FormField>
             )}
+            {form.agentType === 'internal' && webrtcAvailable && (
+              <FormField label="Browser phone" hint="Lets this agent use the softphone in the Agent Desktop. A change applies after the agent's current call ends.">
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={form.webrtcEnabled === true}
+                    onChange={(e) => setForm({ ...form, webrtcEnabled: e.target.checked })}
+                  />
+                  Enable browser phone
+                </label>
+              </FormField>
+            )}
             {form.agentType === 'gateway' && (
               <>
-                <FormField label="Gateway Name" hint="FreeSWITCH gateway name (e.g. service-provider)">
+                <FormField label="Gateway Name" hint="SIPCommunication gateway name (e.g. service-provider)">
                   <input
                     required
                     value={form.gateway}
@@ -527,6 +588,16 @@ export default function Agents() {
                 onChange={(e) => setForm({ ...form, busyDelayTime: Number(e.target.value) })}
                 className={inputClass} />
             </FormField>
+            <FormField label="No Answer Delay (sec)">
+              <input type="number" min="0" value={form.noAnswerDelayTime}
+                onChange={(e) => setForm({ ...form, noAnswerDelayTime: Number(e.target.value) })}
+                className={inputClass} />
+            </FormField>
+            <FormField label="Ring Timeout (sec)" hint="Per-agent ring time before no-answer. Leave blank for the default (no override).">
+              <input type="number" min="1" max="600" value={form.ringTimeout}
+                onChange={(e) => setForm({ ...form, ringTimeout: e.target.value === '' ? '' : Number(e.target.value) })}
+                className={inputClass} placeholder="default" />
+            </FormField>
           </div>
         </form>
       </Modal>
@@ -546,9 +617,9 @@ export default function Agents() {
         }
       >
         <form id="pin-form" onSubmit={handleSetPin} className="space-y-4">
-          <p className="text-sm text-gray-500 dark:text-ink-dim">
-            Set a PIN for <strong className="text-gray-800 dark:text-ink">{pinAgentName}</strong>{' '}
-            (<code className="text-xs bg-gray-100 dark:bg-panel-raised px-1 rounded font-mono">{pinAgentId}</code>)
+          <p className="text-sm text-ink-dim">
+            Set a PIN for <strong className="text-ink">{pinAgentName}</strong>{' '}
+            (<code className="text-xs bg-surface-2 dark:bg-panel-raised px-1 rounded font-mono">{pinAgentId}</code>)
             to log in to the Agent Desktop.
           </p>
           {pinError && (

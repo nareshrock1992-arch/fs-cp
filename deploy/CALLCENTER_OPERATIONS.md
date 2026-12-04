@@ -246,6 +246,7 @@ System generates:
 | Wrap-up Time | 20s | ACW before next call |
 | Reject Delay | 2s | Retry delay after agent rejects |
 | Busy Delay | 60s | Retry delay when agent line busy |
+| No Answer Delay | 10s | Wait before the next call is offered after a missed call. **Applied since the fs-cc e785d785 sync**; earlier fs-cp releases did not send it to FreeSWITCH (agents were re-offered at once, 0 s). Set it to 0 for an agent to keep the old behaviour. |
 
 ---
 

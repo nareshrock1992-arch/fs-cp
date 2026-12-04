@@ -49,8 +49,8 @@ function DetailModal({ uuid, onClose }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center px-4" role="dialog" aria-modal="true" aria-label="Call details">
-      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative w-full max-w-md rounded-xl border border-panel-border bg-panel-surface shadow-2xl">
+      <div className="absolute inset-0 bg-black/50" onClick={onClose} />
+      <div className="relative w-full max-w-md rounded-xl border border-panel-border bg-panel-surface shadow-card-hover">
         <div className="flex items-center justify-between px-5 py-4 border-b border-panel-border">
           <h3 className="font-semibold text-sm text-ink">Call Details</h3>
           <button onClick={onClose} aria-label="Close" className="text-ink-faint hover:text-ink"><X size={18} /></button>
@@ -63,7 +63,7 @@ function DetailModal({ uuid, onClose }) {
           ) : row ? (
             <div>
               <Row label="Direction" value={row.direction === 'outbound' ? 'Outbound' : 'Inbound'} />
-              <Row label="Caller" value={row.ani} />
+              <Row label="Caller" value={row.caller_name ? `${row.caller_name} (${row.ani || '—'})` : row.ani} />
               <Row label="Called" value={row.dnis} />
               <Row label="Queue" value={row.queue_name} />
               <Row label="Started" value={formatDateTime(row.start_time)} />
@@ -73,14 +73,30 @@ function DetailModal({ uuid, onClose }) {
               <Row label="Talk" value={formatDuration(row.talk_seconds ?? row.agent_talk_seconds)} />
               <Row label="Total" value={formatDuration(row.total_seconds)} />
               <Row label="Disposition" value={row.disposition} />
+              <Row label="Outcome" value={outcomeText(row)} />
+              {row.outcome_notes && <Row label="Notes" value={<span className="whitespace-pre-wrap">{row.outcome_notes}</span>} />}
               <Row label="Abandoned" value={row.abandoned ? 'Yes' : 'No'} />
-              <Row label="Call UUID" value={<code className="text-[10px]">{row.call_uuid}</code>} />
+              <Row label="Call UUID" value={<code className="text-[0.6875rem]">{row.call_uuid}</code>} />
             </div>
           ) : null}
         </div>
       </div>
     </div>
   );
+}
+
+/** Wrap-up outcome (M1): saved outcome, "Not set" for an answered queue call without one. */
+export function outcomeText(c) {
+  if (c.outcome_name) return c.outcome_source === 'system' ? `${c.outcome_name} (system)` : c.outcome_name;
+  if (!c.missed && c.queue_name && c.agent_answer_time) return 'Not set';
+  return '—';
+}
+
+/** What happened to the call, from this agent's point of view. */
+export function callResult(c) {
+  if (c.missed) return c.disposition === 'answered' ? 'Answered by another agent' : 'Not answered';
+  if (c.abandoned) return 'Caller hung up';
+  return c.disposition ? c.disposition.charAt(0).toUpperCase() + c.disposition.slice(1) : '—';
 }
 
 export default function CallHistory() {
@@ -116,7 +132,7 @@ export default function CallHistory() {
   return (
     <div className="card p-4">
       <div className="flex items-center justify-between mb-3 gap-3 flex-wrap">
-        <h2 className="text-sm font-semibold text-ink-dim uppercase tracking-wider">Call History</h2>
+        <h2 className="text-sm font-semibold text-ink-dim">Call History</h2>
         <div className="flex items-center gap-2 flex-wrap">
           <select
             value={direction}
@@ -156,13 +172,14 @@ export default function CallHistory() {
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
-              <tr className="text-left text-[11px] uppercase tracking-wider text-ink-faint border-b border-panel-border">
+              <tr className="text-left text-[0.6875rem] text-ink-faint border-b border-panel-border">
                 <th className="py-2 pr-3 font-semibold">Direction</th>
                 <th className="py-2 pr-3 font-semibold">Caller</th>
                 <th className="py-2 pr-3 font-semibold">Queue</th>
                 <th className="py-2 pr-3 font-semibold">Started</th>
-                <th className="py-2 pr-3 font-semibold">Talk</th>
-                <th className="py-2 pr-3 font-semibold">Disposition</th>
+                <th className="py-2 pr-3 font-semibold" title="Your talk time on this call">Your talk</th>
+                <th className="py-2 pr-3 font-semibold">Result</th>
+                <th className="py-2 pr-3 font-semibold">Outcome</th>
               </tr>
             </thead>
             <tbody>
@@ -175,11 +192,12 @@ export default function CallHistory() {
                   className="border-b border-panel-border/40 hover:bg-panel-raised cursor-pointer focus:bg-panel-raised focus:outline-none"
                 >
                   <td className="py-2 pr-3"><DirectionBadge direction={c.direction} missed={c.missed} abandoned={c.abandoned} /></td>
-                  <td className="py-2 pr-3 text-ink-dim">{c.direction === 'outbound' ? c.dnis : c.ani || 'Anonymous'}</td>
+                  <td className="py-2 pr-3 text-ink-dim">{c.direction === 'outbound' ? c.dnis : (c.caller_name ? `${c.caller_name} (${c.ani || '—'})` : c.ani || 'Anonymous')}</td>
                   <td className="py-2 pr-3 text-ink-faint">{c.queue_name || '—'}</td>
                   <td className="py-2 pr-3 text-ink-faint">{formatDateTime(c.start_time)}</td>
-                  <td className="py-2 pr-3 text-ink-dim tabular-nums">{formatDuration(c.talk_seconds ?? c.agent_talk_seconds)}</td>
-                  <td className="py-2 pr-3 text-ink-faint">{c.disposition || '—'}</td>
+                  <td className="py-2 pr-3 text-ink-dim tabular-nums">{c.missed ? '—' : formatDuration(c.agent_talk_seconds ?? c.talk_seconds)}</td>
+                  <td className="py-2 pr-3 text-ink-faint">{callResult(c)}</td>
+                  <td className="py-2 pr-3 text-ink-dim">{outcomeText(c)}</td>
                 </tr>
               ))}
             </tbody>

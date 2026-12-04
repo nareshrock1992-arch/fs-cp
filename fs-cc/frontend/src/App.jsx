@@ -1,19 +1,26 @@
+import { lazy, Suspense } from 'react';
 import { Navigate, Routes, Route } from 'react-router-dom';
+// PERF-1: pages are loaded on demand (code splitting); Login and Layout stay in the main bundle.
 import { useAuth } from './hooks/useAuth.js';
 
 import Layout from './components/layout/Layout.jsx';
 import Login from './pages/Login.jsx';
-import Dashboard from './pages/Dashboard.jsx';
-import Agents from './pages/Agents.jsx';
-import Queues from './pages/Queues.jsx';
-import LiveCalls from './pages/LiveCalls.jsx';
-import QueueStats from './pages/QueueStats.jsx';
-import LiveAgents from './pages/LiveAgents.jsx';
-import Reports from './pages/Reports.jsx';
-import UserManagement from './pages/UserManagement.jsx';
-import BreakCodes from './pages/BreakCodes.jsx';
-import BreakHistoryReport from './pages/reports/BreakHistoryReport.jsx';
-import CallHistoryReport from './pages/reports/CallHistoryReport.jsx';
+const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
+const Agents = lazy(() => import('./pages/Agents.jsx'));
+const Queues = lazy(() => import('./pages/Queues.jsx'));
+const LiveCalls = lazy(() => import('./pages/LiveCalls.jsx'));
+const QueueStats = lazy(() => import('./pages/QueueStats.jsx'));
+const LiveAgents = lazy(() => import('./pages/LiveAgents.jsx'));
+const LiveOperations = lazy(() => import('./pages/LiveOperations.jsx'));
+const Reports = lazy(() => import('./pages/Reports.jsx'));
+const AgentPerformanceDashboard = lazy(() => import('./pages/AgentPerformanceDashboard.jsx'));
+const UserManagement = lazy(() => import('./pages/UserManagement.jsx'));
+const BreakCodes = lazy(() => import('./pages/BreakCodes.jsx'));
+const DispositionCodes = lazy(() => import('./pages/DispositionCodes.jsx'));
+const ActivityLog = lazy(() => import('./pages/ActivityLog.jsx'));
+const Wallboard = lazy(() => import('./pages/Wallboard.jsx'));
+const BreakHistoryReport = lazy(() => import('./pages/reports/BreakHistoryReport.jsx'));
+const CallHistoryReport = lazy(() => import('./pages/reports/CallHistoryReport.jsx'));
 
 function ProtectedRoute({ children }) {
   const { isAuth } = useAuth();
@@ -47,10 +54,36 @@ function BreakCodesRoute({ children }) {
   return children;
 }
 
+function OutcomesRoute({ children }) {
+  const { user, isAuth } = useAuth();
+  if (!isAuth) return <Navigate to="/login" replace />;
+  const canManage =
+    user?.role === 'admin' ||
+    (Array.isArray(user?.permissions) && user.permissions.includes('manage_dispositions'));
+  if (!canManage) return <Navigate to="/" replace />;
+  return children;
+}
+
+function ActivityRoute({ children }) {
+  const { user, isAuth } = useAuth();
+  if (!isAuth) return <Navigate to="/login" replace />;
+  const canView =
+    user?.role === 'admin' ||
+    (Array.isArray(user?.permissions) && user.permissions.includes('view_activity_log'));
+  if (!canView) return <Navigate to="/" replace />;
+  return children;
+}
+
 export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<Login />} />
+      {/* Full-screen wallboard for a TV (M2): any signed-in admin/supervisor, no sidebar. */}
+      <Route path="/wallboard" element={
+        <ProtectedRoute>
+          <Suspense fallback={<p className="p-4 text-sm text-ink-dim" role="status">Loading…</p>}><Wallboard /></Suspense>
+        </ProtectedRoute>
+      } />
 
       <Route
         element={
@@ -60,6 +93,9 @@ export default function App() {
         }
       >
         <Route index element={<Dashboard />} />
+        {/* Primary supervisor real-time workspace. /live-calls and /live-agents
+            are retained below as secondary detail views (deep links preserved). */}
+        <Route path="live-operations" element={<LiveOperations />} />
         <Route path="live-calls" element={<LiveCalls />} />
         <Route path="live-agents" element={<LiveAgents />} />
         <Route path="agents" element={<Agents />} />
@@ -70,6 +106,14 @@ export default function App() {
           element={
             <ReportsRoute>
               <Reports />
+            </ReportsRoute>
+          }
+        />
+        <Route
+          path="agent-performance"
+          element={
+            <ReportsRoute>
+              <AgentPerformanceDashboard />
             </ReportsRoute>
           }
         />
@@ -95,6 +139,22 @@ export default function App() {
             <BreakCodesRoute>
               <BreakCodes />
             </BreakCodesRoute>
+          }
+        />
+        <Route
+          path="disposition-codes"
+          element={
+            <OutcomesRoute>
+              <DispositionCodes />
+            </OutcomesRoute>
+          }
+        />
+        <Route
+          path="activity-log"
+          element={
+            <ActivityRoute>
+              <ActivityLog />
+            </ActivityRoute>
           }
         />
         <Route

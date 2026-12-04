@@ -10,13 +10,17 @@ function fmtSeconds(s) {
 }
 
 function SlaBar({ pct }) {
+  // null = no answered or abandoned calls yet: show "—", never a fake 0 %.
+  if (pct == null) {
+    return <p className="text-xs text-ink-faint mt-0.5" title="No answered or abandoned calls yet">— no calls yet</p>;
+  }
   const color = pct >= 80 ? 'bg-lamp-ok' : pct >= 60 ? 'bg-lamp-warn' : 'bg-lamp-alert';
   return (
     <div className="flex items-center gap-1.5 mt-0.5">
-      <div className="flex-1 h-1.5 rounded-full dark:bg-panel-border bg-gray-200 overflow-hidden">
+      <div className="flex-1 h-1.5 rounded-full dark:bg-panel-border bg-border overflow-hidden">
         <div className={`h-full rounded-full ${color}`} style={{ width: `${Math.min(pct, 100)}%` }} />
       </div>
-      <span className="text-xs font-mono tnum dark:text-ink-dim text-gray-600 shrink-0">{pct}%</span>
+      <span className="text-xs font-mono tnum text-ink-dim shrink-0">{pct}%</span>
     </div>
   );
 }
@@ -24,11 +28,11 @@ function SlaBar({ pct }) {
 // Stat cell used in both Live and Today grids
 function Stat({ label, value, colorClass, title }) {
   return (
-    <div title={title}>
-      <p className="text-[10px] uppercase tracking-widest font-display font-medium dark:text-ink-faint text-gray-400 leading-none mb-0.5">
+    <div title={title} className="min-w-0">
+      <p className="text-[0.6875rem] font-display font-medium text-ink-faint leading-none mb-0.5">
         {label}
       </p>
-      <p className={`text-sm font-semibold font-mono tnum ${colorClass ?? 'dark:text-ink text-gray-800'}`}>
+      <p className={`text-sm font-semibold font-mono tnum min-w-0 [overflow-wrap:anywhere] ${colorClass ?? 'text-ink'}`}>
         {value}
       </p>
     </div>
@@ -53,29 +57,29 @@ function QueueCard({ q }) {
 
   // Color: answer rate — higher is better
   const answerRateColor = offered === 0
-    ? 'dark:text-ink-dim text-gray-500'
+    ? 'text-ink-dim'
     : answerRate >= 80 ? 'text-lamp-ok'
     : answerRate >= 60 ? 'text-lamp-warn'
     : 'text-lamp-alert';
 
   // Color: abandon rate — lower is better
   const abandonRateColor = offered === 0
-    ? 'dark:text-ink-dim text-gray-500'
+    ? 'text-ink-dim'
     : abandonRate === 0    ? 'text-lamp-ok'
     : abandonRate <= 10   ? 'text-lamp-warn'
     : 'text-lamp-alert';
 
-  const slaVal = Number(q.sla_pct_today) || 0;
+  const slaVal = q.sla_pct_today == null ? null : Number(q.sla_pct_today);
 
   return (
-    <div className="rounded-lg border shadow-card dark:bg-panel-surface dark:border-panel-border bg-white border-gray-200">
+    <div className="rounded-lg border shadow-card dark:bg-panel-surface dark:border-panel-border bg-white border-border">
 
       {/* Card header — compact py-2.5 vs Panel's py-3.5 */}
-      <div className="px-4 py-2.5 border-b dark:border-panel-border border-gray-100">
-        <p className="text-[9px] uppercase tracking-[0.12em] font-bold dark:text-brand-light text-blue-500 font-display mb-0.5">
+      <div className="px-4 py-2.5 border-b dark:border-panel-border border-border">
+        <p className="text-[0.6875rem] tracking-[0.12em] font-bold dark:text-brand-light text-blue-500 font-display mb-0.5">
           {q.strategy}
         </p>
-        <h2 className="font-display font-semibold text-sm tracking-wide dark:text-ink text-gray-900">
+        <h2 className="font-display font-semibold text-sm text-ink">
           {q.display_name || q.queue_name}
         </h2>
       </div>
@@ -83,7 +87,7 @@ function QueueCard({ q }) {
       <div className="p-4">
 
         {/* ── LIVE — 4 KPI tiles ──────────────────────────────────────── */}
-        <div className="grid grid-cols-4 gap-3 mb-3">
+        <div className="kpi-grid [--kpi-min:6.5rem] mb-3">
           {[
             { label: 'Waiting',          value: q.waiting,          tone: q.waiting > 0 ? 'amber' : null },
             { label: 'In Call',           value: q.active,           tone: q.active  > 0 ? 'green' : null },
@@ -93,30 +97,30 @@ function QueueCard({ q }) {
             const color = tone === 'green' ? 'text-lamp-ok'
               : tone === 'amber' ? 'text-lamp-warn'
               : tone === 'red'   ? 'text-lamp-alert'
-              : 'dark:text-ink text-gray-900';
+              : 'text-ink';
             return (
-              <div key={label}>
-                <p className="text-[10px] uppercase tracking-widest font-display font-medium dark:text-ink-faint text-gray-400 leading-none mb-0.5">
+              <div key={label} className="min-w-0">
+                <p className="text-[0.6875rem] font-display font-medium text-ink-faint leading-none mb-0.5">
                   {label}
                 </p>
-                <p className={`text-xl font-semibold font-mono tnum ${color}`}>{value}</p>
+                <p className={`text-metric ${color}`}>{value}</p>
               </div>
             );
           })}
         </div>
 
         {/* ── TODAY — 4×2 compact stat grid ───────────────────────────── */}
-        <div className="border-t dark:border-panel-border border-gray-100 pt-3">
-          <p className="text-[10px] uppercase tracking-widest font-display font-medium dark:text-ink-faint text-gray-400 mb-2">
+        <div className="border-t dark:border-panel-border border-border pt-3">
+          <p className="text-[0.6875rem] font-display font-medium text-ink-faint mb-2">
             Today
           </p>
-          <div className="grid grid-cols-4 gap-x-3 gap-y-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-2.5">
 
             {/* Row 1: volume + efficiency */}
             <Stat label="Offered"     value={q.offered_today}  />
             <Stat label="Answered"    value={q.answered_today} colorClass="text-lamp-ok" />
             <Stat label="Answer Rate" value={`${answerRate}%`} colorClass={answerRateColor} />
-            <Stat label="Avg Wait"    value={fmtSeconds(q.avg_wait_today)} colorClass="dark:text-ink-dim text-gray-500" />
+            <Stat label="Avg Wait"    value={fmtSeconds(q.avg_wait_today)} colorClass="text-ink-dim" />
 
             {/* Row 2: abandonment + SLA */}
             <Stat
@@ -135,7 +139,7 @@ function QueueCard({ q }) {
 
             {/* SLA — keeps the bar visualization */}
             <div>
-              <p className="text-[10px] uppercase tracking-widest font-display font-medium dark:text-ink-faint text-gray-400 leading-none mb-0.5">
+              <p className="text-[0.6875rem] font-display font-medium text-ink-faint leading-none mb-0.5">
                 SLA ({q.max_wait_time}s)
               </p>
               <SlaBar pct={slaVal} />
@@ -180,7 +184,7 @@ export default function QueueStats() {
   useSocketEvent('agent:state',     load);
   useSocketEvent('agent:status',    load);
 
-  if (loading) return <p className="text-sm dark:text-ink-dim text-gray-500">Loading queue statistics…</p>;
+  if (loading) return <p className="text-sm text-ink-dim">Loading queue statistics…</p>;
   if (error)   return <p className="text-sm text-lamp-alert">{error}</p>;
 
   // Responsive 2-column grid: 1 col on mobile, 2 cols from md (768px) up.
@@ -193,8 +197,8 @@ export default function QueueStats() {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
       {queues.length === 0 ? (
-        <div className="col-span-full rounded-lg border shadow-card dark:bg-panel-surface dark:border-panel-border bg-white border-gray-200 p-5">
-          <p className="text-sm dark:text-ink-dim text-gray-500">No active queues found.</p>
+        <div className="col-span-full rounded-lg border shadow-card dark:bg-panel-surface dark:border-panel-border bg-white border-border p-5">
+          <p className="text-sm text-ink-dim">No active queues found.</p>
         </div>
       ) : (
         queues.map(q => <QueueCard key={q.queue_name} q={q} />)

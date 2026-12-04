@@ -3,6 +3,8 @@ import { EventEmitter } from 'events';
 import { config } from '../config/index.js';
 import { query } from '../db/pool.js';
 import * as agentSession from './agentSessionService.js';
+import * as preQueue from './preQueueStore.js';
+import { cleanCallerName } from '../utils/callerName.js';
 
 const { host: FS_ESL_HOST, port: FS_ESL_PORT,
         password: FS_ESL_PASSWORD, reconnectMs: RECONNECT_MS } = config.esl;
@@ -40,6 +42,20 @@ function scheduleReconnect() {
 // Flushed into the DB row when member-queue-start fires.
 const ivrBuffer = new Map();
 
+// Pre-queue live-view TTL sweep. Emits a "stale" removal for any pre-queue
+// caller we have stopped observing (not a confirmed hangup). Guarded so a
+// reconnect replaces the old timer rather than stacking a second one.
+function startPreQueueReaper() {
+  if (eslService._preQueueReaper) clearInterval(eslService._preQueueReaper);
+  eslService._preQueueReaper = setInterval(() => {
+    const stale = preQueue.sweepStale(Date.now());
+    for (const chanUuid of stale) {
+      ccEvents.emit('prequeue:remove', { chanUuid, reason: 'stale' });
+    }
+  }, 60 * 1000);
+  if (typeof eslService._preQueueReaper.unref === 'function') eslService._preQueueReaper.unref();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -48,7 +64,7 @@ const delay = (ms) => new Promise(r => setTimeout(r, ms));
 
 // Polls mod_callcenter until it responds without an error.
 // FreeSWITCH loads modules asynchronously after the ESL handshake, so
-// "callcenter_config queue add" can return "-ERR no reply" if we push too soon.
+// callcenter_config commands can return "-ERR no reply" if we push too soon.
 async function waitForModCallcenter(maxWaitMs = 45_000) {
   const start = Date.now();
   let attempt = 0;
@@ -81,6 +97,11 @@ export function connectESL() {
     _reconnectAttempts = 0;  // reset counter on successful connect
     console.log(`[ESL] Connected to FreeSWITCH at ${FS_ESL_HOST}:${FS_ESL_PORT}`);
     ccEvents.emit('esl:status', { connected: true });
+
+    // Reset the pre-queue live view: the previous connection's in-flight IVR
+    // callers are stale and will rebuild from the resuming event stream.
+    preQueue.clear();
+    startPreQueueReaper();
 
     // CRITICAL: CUSTOM must come AFTER plain event names.
     conn.events('plain',
@@ -171,6 +192,47 @@ function parseFsTable(raw) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Normalize one parsed `callcenter_config agent list` row → live agent snapshot.
+//
+// LIVE runtime values ONLY (mod_callcenter's in-memory counters). These reset on
+// agent re-add / FS restart, so they MUST NOT be used as a historical reporting
+// source (historical truth = agent_history/calls/agent_sessions in PostgreSQL).
+//
+// Defensive by design: FreeSWITCH column names can vary between versions, so a
+// missing column yields null rather than throwing. Numeric columns are coerced;
+// anything non-numeric/absent → null. The raw row is preserved under `_raw` for
+// troubleshooting/version drift.
+// ─────────────────────────────────────────────────────────────────────────────
+const numOrNull = v => {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+const strOrNull = v => (v === undefined || v === null || v === '' ? null : String(v));
+
+export function normalizeAgentLive(row) {
+  if (!row || typeof row !== 'object') return null;
+  return {
+    name:                strOrNull(row.name),
+    fs_type:             strOrNull(row.type),                 // callback | uuid-standby (FS live)
+    contact:             strOrNull(row.contact),
+    status:              strOrNull(row.status),
+    state:               strOrNull(row.state),
+    uuid:                strOrNull(row.uuid),
+    no_answer_count:     numOrNull(row.no_answer_count),
+    calls_answered:      numOrNull(row.calls_answered),
+    talk_time:           numOrNull(row.talk_time),
+    ready_time:          numOrNull(row.ready_time),
+    external_calls_count: numOrNull(row.external_calls_count),
+    last_offered_call:   numOrNull(row.last_offered_call),
+    last_bridge_start:   numOrNull(row.last_bridge_start),
+    last_bridge_end:     numOrNull(row.last_bridge_end),
+    last_status_change:  numOrNull(row.last_status_change),
+    _raw:                row,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // mod_callcenter API helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -185,18 +247,35 @@ export const cc = {
   agentSetState:  (agentId, state)  => eslApi(`callcenter_config agent set state ${agentId} '${state}'`),
   agentSetParam:  (agentId, p, v)   => eslApi(`callcenter_config agent set ${p} ${agentId} ${v}`),
 
-  queueAdd: (name) =>
-    eslApiSafe(`callcenter_config queue add ${name}`, `queue add ${name}`),
+  // mod_callcenter 1.10.12 has no "queue add" / "queue set": queues and their
+  // parameters come from callcenter.conf.xml. queueAdd loads a queue that is in
+  // the XML; queueSetParam is kept for callers but sends nothing (BUG-004).
+  queueAdd:    (name) => eslApi(`callcenter_config queue load ${name}`),
+  queueReload: (name) => eslApi(`callcenter_config queue reload ${name}`),
   queueDel:      (name)       => eslApi(`callcenter_config queue del ${name}`),
-  queueSetParam: (name, p, v) => eslApi(`callcenter_config queue set ${p} ${name} '${v}'`),
+  queueSetParam: async (name, p, v) => {
+    console.warn(`[esl] queue ${name}: ${p}=${v} saved in the database only; FreeSWITCH applies it after a queue XML export`);
+    return '-ERR not supported by mod_callcenter (use queue XML export)';
+  },
 
   tierAdd: (queue, agent, level = 1, pos = 1) =>
     eslApiSafe(`callcenter_config tier add ${queue} ${agent} ${level} ${pos}`,
                `tier add ${queue}/${agent}`),
   tierDel:      (queue, agent)        => eslApi(`callcenter_config tier del ${queue} ${agent}`),
   tierSetState: (queue, agent, state) => eslApi(`callcenter_config tier set state ${queue} ${agent} '${state}'`),
+  // mod_callcenter supports live tier level/position changes (native commands).
+  tierSetLevel:    (queue, agent, level) => eslApi(`callcenter_config tier set level ${queue} ${agent} ${level}`),
+  tierSetPosition: (queue, agent, pos)   => eslApi(`callcenter_config tier set position ${queue} ${agent} ${pos}`),
 
   agentList:        ()     => eslApi('callcenter_config agent list').then(parseFsTable),
+  // Live snapshot for ONE agent, normalized. LIVE runtime only — never a
+  // historical source. Returns null when the agent is absent from FS output.
+  agentLive:        (agentId) => eslApi('callcenter_config agent list')
+                                   .then(parseFsTable)
+                                   .then(rows => {
+                                     const r = rows.find(x => (x.name || '') === agentId);
+                                     return r ? normalizeAgentLive(r) : null;
+                                   }),
   queueList:        ()     => eslApi('callcenter_config queue list').then(parseFsTable),
   tierList:         ()     => eslApi('callcenter_config tier list').then(parseFsTable),
   queueListMembers: (name) => eslApi(`callcenter_config queue list members ${name}`).then(parseFsTable),
@@ -316,15 +395,67 @@ async function flushIvrBuffer(callUuid, chanUuid, queueName) {
 // pushToFreeSWITCH — PostgreSQL → FreeSWITCH
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Queue settings drift between PostgreSQL (what the admin portal shows) and the
+ * running mod_callcenter queue. FreeSWITCH 1.10.12 has NO "queue add" / "queue set"
+ * API (verified in mod_callcenter.c: queue supports load|unload|reload|list|count
+ * only), so queue parameters come exclusively from callcenter.conf.xml. Any
+ * difference means an admin change has not reached FreeSWITCH (BUG-004).
+ * Returns [{ field, db, fs }]. Pure, unit-tested.
+ */
+export function queueDrift(dbQueue, fsRow) {
+  if (!fsRow) return [{ field: 'loaded', db: 'yes', fs: 'not loaded' }];
+  const norm = (v) => (v === null || v === undefined ? '' : String(v).trim());
+  const pairs = [
+    ['strategy', dbQueue.strategy, fsRow.strategy],
+    ['moh_sound', dbQueue.moh_sound || 'local_stream://moh', fsRow.moh_sound],
+    ['max_wait_time', dbQueue.max_wait_time ?? 0, fsRow.max_wait_time],
+    ['max_wait_time_with_no_agent', dbQueue.max_wait_time_w_no_agent ?? 0, fsRow.max_wait_time_with_no_agent],
+    ['agent_no_answer_status', dbQueue.agent_no_answer_status || 'On Break', fsRow.agent_no_answer_status],
+  ];
+  return pairs
+    .filter(([, db, fsv]) => fsv !== undefined && norm(db) !== norm(fsv))
+    .map(([field, db, fsv]) => ({ field, db: norm(db), fs: norm(fsv) }));
+}
+
+let lastQueueDrift = [];
+/** Queue settings that differed from the database at the last startup push: [{ queue, field, db, fs }]. */
+export function getQueueDrift() { return lastQueueDrift; }
+
+/**
+ * Live drift check for the Queues page (UI-1): compares every active queue in the
+ * database with what mod_callcenter is running right now. Read-only — sends only
+ * "queue list". Returns { checked, eslConnected, drift: [{ queue, field, db, fs }] }.
+ * Dependencies are injectable for unit tests.
+ */
+export async function checkQueueDrift({
+  fetchDbQueues = async () => (await query(
+    `SELECT name, strategy, moh_sound, max_wait_time, max_wait_time_w_no_agent, agent_no_answer_status
+     FROM queues WHERE active = true ORDER BY name`)).rows,
+  listFsQueues = async () => parseFsTable(await eslApi('callcenter_config queue list')),
+} = {}) {
+  const dbQueues = await fetchDbQueues();
+  let fsRows;
+  try { fsRows = await listFsQueues(); }
+  catch { return { checked: dbQueues.length, eslConnected: false, drift: [] }; }
+  const byName = new Map(fsRows.map((r) => [r.name, r]));
+  const drift = [];
+  for (const q of dbQueues) {
+    for (const d of queueDrift(q, byName.get(q.name))) drift.push({ queue: q.name, ...d });
+  }
+  return { checked: dbQueues.length, eslConnected: true, drift };
+}
+
 export async function pushToFreeSWITCH() {
   console.log('[esl] ► pushToFreeSWITCH: rebuilding FreeSWITCH state from PostgreSQL …');
 
   // ── Fetch all data from DB first (3 queries total, not N) ─────────────────
   const [{ rows: queues }, { rows: agents }, { rows: tiers }] = await Promise.all([
-    query(`SELECT id, name, strategy, moh_sound, max_wait_time, max_wait_time_w_no_agent
+    query(`SELECT id, name, strategy, moh_sound, max_wait_time, max_wait_time_w_no_agent,
+                  agent_no_answer_status
            FROM queues WHERE active = true ORDER BY name`),
-    query(`SELECT agent_id, contact, status, max_no_answer, wrap_up_time,
-                  reject_delay_time, busy_delay_time
+    query(`SELECT agent_id, fs_agent_type, contact, status, max_no_answer, wrap_up_time,
+                  reject_delay_time, busy_delay_time, no_answer_delay_time
            FROM agents WHERE active = true ORDER BY agent_id`),
     query(`SELECT a.agent_id, q.name AS queue_name, t.level, t.position
            FROM agent_tiers t
@@ -333,38 +464,48 @@ export async function pushToFreeSWITCH() {
            WHERE a.active = true AND q.active = true`)
   ]);
 
-  // ── Push queues (sequential — mod_callcenter is not thread-safe) ──────────
+  // ── Queues: load if needed, then report DB <-> FreeSWITCH drift ───────────
+  // mod_callcenter takes queue parameters only from callcenter.conf.xml (no
+  // "queue set" API in 1.10.12), so no parameter commands are sent. Queues not
+  // loaded yet are loaded; every setting that differs from the database is logged
+  // so a stale XML file is visible instead of silent (BUG-004).
+  let fsQueues = new Map();
+  try {
+    fsQueues = new Map(parseFsTable(await eslApi('callcenter_config queue list')).map((r) => [r.name, r]));
+  } catch (err) { console.warn('[esl] could not list loaded queues:', err.message); }
+  const drift = [];
   for (const q of queues) {
     try {
-      const addResult = await eslApiSafe(
-        `callcenter_config queue add ${q.name}`, `queue add ${q.name}`
-      );
-      // If add returned a fatal error (not "already exists"), skip param updates
-      if (addResult && addResult.startsWith('-ERR') &&
-          !/already exist|already have/i.test(addResult)) {
-        console.error(`[esl] push queue ${q.name} add failed: ${addResult}`);
-        continue;
+      if (!fsQueues.has(q.name)) {
+        const loadResult = await eslApi(`callcenter_config queue load ${q.name}`);
+        if (loadResult.startsWith('-ERR')) {
+          console.error(`[esl] queue ${q.name} is not in callcenter.conf.xml (${loadResult}): export the queue XML`);
+          drift.push({ queue: q.name, field: 'loaded', db: 'yes', fs: 'missing from callcenter.conf.xml' });
+          continue;
+        }
+        const reread = parseFsTable(await eslApi('callcenter_config queue list')).find((r) => r.name === q.name);
+        if (reread) fsQueues.set(q.name, reread);
       }
-      await eslApi(`callcenter_config queue set strategy ${q.name} '${q.strategy}'`);
-      await eslApi(`callcenter_config queue set moh-sound ${q.name} '${q.moh_sound || 'local_stream://moh'}'`);
-      await eslApi(`callcenter_config queue set max-wait-time ${q.name} ${q.max_wait_time}`);
-      if (q.max_wait_time_w_no_agent)
-        await eslApi(`callcenter_config queue set max-wait-time-with-no-agent ${q.name} ${q.max_wait_time_w_no_agent}`);
-      await eslApi(`callcenter_config queue set agent-no-answer-status ${q.name} 'On Break'`);
-    } catch (err) { console.error(`[esl] push queue ${q.name}:`, err.message); }
+      for (const d of queueDrift(q, fsQueues.get(q.name))) {
+        drift.push({ queue: q.name, ...d });
+        console.warn(`[esl] queue ${q.name}: ${d.field} is "${d.fs}" in FreeSWITCH but "${d.db}" in the database (apply with queue XML export)`);
+      }
+    } catch (err) { console.error(`[esl] queue ${q.name}:`, err.message); }
   }
-  console.log(`[esl] ✓ pushed ${queues.length} queue(s)`);
+  lastQueueDrift = drift;
+  console.log(`[esl] ✓ checked ${queues.length} queue(s); ${drift.length} setting(s) differ from the database`);
 
   // ── Push agents ───────────────────────────────────────────────────────────
   for (const a of agents) {
     try {
-      await eslApiSafe(`callcenter_config agent add ${a.agent_id} callback`, `agent add ${a.agent_id}`);
+      await eslApiSafe(`callcenter_config agent add ${a.agent_id} ${a.fs_agent_type || 'callback'}`, `agent add ${a.agent_id}`);
       await eslApi(`callcenter_config agent set contact ${a.agent_id} ${a.contact}`);
       await eslApi(`callcenter_config agent set status ${a.agent_id} '${a.status}'`);
       await eslApi(`callcenter_config agent set max_no_answer ${a.agent_id} ${a.max_no_answer}`);
       await eslApi(`callcenter_config agent set wrap_up_time ${a.agent_id} ${a.wrap_up_time}`);
       await eslApi(`callcenter_config agent set reject_delay_time ${a.agent_id} ${a.reject_delay_time}`);
       await eslApi(`callcenter_config agent set busy_delay_time ${a.agent_id} ${a.busy_delay_time}`);
+      await eslApi(`callcenter_config agent set no_answer_delay_time ${a.agent_id} ${a.no_answer_delay_time ?? 10}`);
     } catch (err) { console.error(`[esl] push agent ${a.agent_id}:`, err.message); }
   }
   console.log(`[esl] ✓ pushed ${agents.length} agent(s)`);
@@ -747,20 +888,34 @@ async function handleCallcenterEvent(evt) {
       const ani       = (evt.getHeader('CC-Member-CID-Number') || evt.getHeader('Caller-Caller-ID-Number') || '').slice(0, 64);
       const dnis      = (evt.getHeader('Caller-Destination-Number') || '').slice(0, 64);
       if (!callUuid) break;
+      // Caller display name: prefer the FreeSWITCH-supplied name (member CID name,
+      // else the caller-leg name); fall back to the agent directory ONLY when the
+      // caller number matches an agent extension and no usable name was supplied.
+      let cidName = cleanCallerName(
+        evt.getHeader('CC-Member-CID-Name') || evt.getHeader('Caller-Caller-ID-Name'), ani);
+      if (!cidName && ani) cidName = await resolveAgentNameFallback(ani);
       console.log(`[esl] member-queue-start ${callUuid} (chan:${chanUuid}) → ${queueName}`);
       try {
         await query(
-          `INSERT INTO calls (call_uuid, ani, dnis, vdn, queue_name, queue_enter_time, disposition)
-           VALUES ($1,$2,$3,$4,$5,now(),'waiting')
+          `INSERT INTO calls (call_uuid, ani, cid_name, dnis, vdn, queue_name, queue_enter_time, disposition)
+           VALUES ($1,$2,$3,$4,$5,$6,now(),'waiting')
            ON CONFLICT (call_uuid) DO UPDATE SET
              vdn              = EXCLUDED.vdn,
              queue_name       = EXCLUDED.queue_name,
              queue_enter_time = EXCLUDED.queue_enter_time,
+             -- never erase an already-captured caller name with a later NULL
+             cid_name         = COALESCE(EXCLUDED.cid_name, calls.cid_name),
              disposition      = 'waiting'`,
-          [callUuid, ani, dnis, (chanUuid || '').slice(0, 64), queueName]
+          [callUuid, ani, cidName, dnis, (chanUuid || '').slice(0, 64), queueName]
         );
         if (chanUuid) await flushIvrBuffer(callUuid, chanUuid, queueName);
       } catch (err) { console.error('[esl] member-queue-start:', err.message); }
+      // Verified handoff: the caller is now a real queue member (calls row,
+      // correlated via CC-Member-UUID). Remove from the pre-queue view so it is
+      // never counted in both the pre-queue list and the queue list.
+      if (chanUuid && preQueue.handoff(chanUuid, { callUuid, queueName, now: Date.now() })) {
+        ccEvents.emit('prequeue:remove', { chanUuid, reason: 'enqueued', callUuid });
+      }
       ccEvents.emit('call:enqueued', { callUuid, queueName, ani, dnis });
       break;
     }
@@ -998,9 +1153,21 @@ async function handleChannelExecute(evt) {
   }
 
   const step = makeStep({ step: stepName, app });
+  const key = chanUuid.slice(0, 64);
   try {
-    await appendIvrStep(chanUuid.slice(0, 64), step);
+    await appendIvrStep(key, step);
   } catch (err) { console.error('[esl] handleChannelExecute:', err.message); }
+
+  // Surface the caller in the live pre-queue view (same observation that drives
+  // ivrBuffer). Observing a step NEVER implies eligibility or a successful
+  // transfer — those fields stay unknown.
+  const e = preQueue.observe(key, {
+    ani:  evt.getHeader('Caller-Caller-ID-Number') || null,
+    dnis: evt.getHeader('Caller-Destination-Number') || null,
+    stage: stepName,
+    now: Date.now(),
+  });
+  if (e) ccEvents.emit('prequeue:update', preQueue.publicView(e));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1013,21 +1180,73 @@ async function handleDtmf(evt) {
   if (!chanUuid || !digit) return;
 
   const step = makeStep({ step: `pressed_${digit}`, digit });
+  const key = chanUuid.slice(0, 64);
   try {
-    await appendIvrStep(chanUuid.slice(0, 64), step);
+    await appendIvrStep(key, step);
   } catch (err) { console.error('[esl] handleDtmf:', err.message); }
+
+  // A DTMF press is fresh pre-queue activity. Only reflect it for a caller we
+  // are already tracking in IVR (don't create a pre-queue row from a bare digit
+  // on, e.g., an agent channel).
+  if (preQueue.get(key)) {
+    const e = preQueue.observe(key, { stage: `pressed_${digit}`, now: Date.now() });
+    if (e) ccEvents.emit('prequeue:update', preQueue.publicView(e));
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Channel lifecycle handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Fallback caller name for INTERNAL extension calls: if the caller number
+// matches an active agent's extension, use that agent's full name. Used ONLY
+// when FreeSWITCH supplied no usable caller name. Returns a name or null; never
+// throws into the caller (ESL path must stay resilient).
+async function resolveAgentNameFallback(number) {
+  if (!number) return null;
+  try {
+    const { rows } = await query(
+      `SELECT full_name FROM agents
+        WHERE avaya_extension = $1 AND active = true
+        LIMIT 1`,
+      [String(number)]
+    );
+    return cleanCallerName(rows[0]?.full_name, number);
+  } catch (err) {
+    console.error('[esl] resolveAgentNameFallback:', err.message);
+    return null;
+  }
+}
+
 function handleChannelCreate(evt) {
-  ccEvents.emit('channel:create', {
-    uuid: evt.getHeader('Unique-ID'),
-    ani:  evt.getHeader('Caller-Caller-ID-Number'),
-    dnis: evt.getHeader('Caller-Destination-Number')
-  });
+  const uuid = evt.getHeader('Unique-ID');
+  const ani  = evt.getHeader('Caller-Caller-ID-Number');
+  const dnis = evt.getHeader('Caller-Destination-Number');
+  ccEvents.emit('channel:create', { uuid, ani, dnis });
+
+  // Seed the live pre-queue view for INBOUND caller legs.
+  //
+  // Why here and not only in handleChannelExecute: the FS-ENRS IVR runs as a
+  // single mod_lua application and plays its prompts/menus via session:streamFile
+  // / session:playAndGetDigits — core calls that do NOT emit CHANNEL_EXECUTE for
+  // the IVR apps. So CHANNEL_EXECUTE alone never observes most pre-queue callers
+  // (only DTMF and the terminal `callcenter` queue-entry fire). CHANNEL_CREATE
+  // fires once for every inbound caller leg, so we track the caller by its
+  // channel Unique-ID from call start and let handleChannelExecute/handleDtmf
+  // refine the observed stage as those events arrive. The entry is removed on
+  // real queue entry (member-queue-start → handoff), on hangup, or by the TTL
+  // sweep. Creating an entry NEVER implies eligibility or a successful transfer;
+  // those fields stay unknown (see preQueueStore.publicView).
+  //
+  // Only inbound legs: agent/outbound legs (mod_callcenter originations, ENS/ERS
+  // dials) are Call-Direction=outbound and must not appear in the pre-queue view.
+  if (uuid && evt.getHeader('Call-Direction') === 'inbound') {
+    // Caller display name from the calling leg (e.g. internal ext → directory
+    // name). Normalized; null when absent/generic/number-identical.
+    const name = cleanCallerName(evt.getHeader('Caller-Caller-ID-Name'), ani);
+    const e = preQueue.observe(uuid.slice(0, 64), { ani: ani || null, dnis: dnis || null, name, now: Date.now() });
+    if (e) ccEvents.emit('prequeue:update', preQueue.publicView(e));
+  }
 }
 
 function handleChannelAnswer(evt) {
@@ -1040,6 +1259,10 @@ async function handleChannelHangup(evt) {
   const chanUuid = evt.getHeader('Unique-ID');
   const cause    = evt.getHeader('Hangup-Cause');
   ivrBuffer.delete(chanUuid);
+  // Caller hung up before/while in the IVR → remove from the live pre-queue view.
+  if (preQueue.remove(chanUuid, { reason: 'hangup', now: Date.now() })) {
+    ccEvents.emit('prequeue:remove', { chanUuid, reason: 'hangup', cause });
+  }
   try {
     const { rows, rowCount } = await query(
       `UPDATE calls SET
