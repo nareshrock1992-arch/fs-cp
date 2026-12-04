@@ -146,6 +146,8 @@ if [[ "${FS_USER}" != "root" ]]; then
   FS_GID="$(id -g "${FS_USER}" 2>/dev/null || true)"
   [[ "${FS_GID}" =~ ^[0-9]+$ ]] || die "User '${FS_USER}' does not exist on this server. Check how FreeSWITCH runs: ps -o user= -C freeswitch"
   set_v FS_GID "${FS_GID}"
+  # Plain "docker compose ..." then also uses the non-root override (enrs-backend joins that group).
+  set_v COMPOSE_FILE "docker-compose.yml:docker-compose.fs-nonroot.yml"
   ok "FreeSWITCH runs as '${FS_USER}' (group id ${FS_GID}) → non-root mode (FS_GID set)."
 else
   ok "FreeSWITCH runs as root → FS_GID stays empty."
