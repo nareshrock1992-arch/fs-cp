@@ -205,6 +205,10 @@ services:
       # WebSocket upgrades and X-Real-IP for the relay at /cc/api/sip-relay.
       TELEPHONY_MODE: ${TELEPHONY_MODE:-EXTERNAL_PBX}
       SIP_RELAY_UPSTREAM_URL: ${SIP_RELAY_UPSTREAM_URL:-}
+      # CA the relay trusts for the FreeSWITCH WSS certificate (a file inside FS_CONF_DIR,
+      # which is already mounted read-write at the same path). scripts/prepare-webrtc.sh
+      # writes it. Empty = the system CA list (only for a publicly signed certificate).
+      SIP_RELAY_CA_FILE: ${SIP_RELAY_CA_FILE:-}
 
       # First-boot admin bootstrap (used only if no admin user exists in the CC DB).
       # Leave unset after first deploy — the entrypoint exits immediately if one exists.
