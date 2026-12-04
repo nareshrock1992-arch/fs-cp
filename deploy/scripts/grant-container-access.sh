@@ -16,6 +16,18 @@
 # touched. New files in those folders inherit the same access (default ACL), and
 # FreeSWITCH (the folder's owner and group) can always read what the containers write.
 #
+# Scope: the access is per FOLDER (autoload_configs, scripts, dialplan[/default],
+# sounds/enrs, recordings/*), because the backends replace files there. Those
+# containers are therefore trusted with FreeSWITCH config in these folders —
+# keep the Docker host and images under the same control as FreeSWITCH itself.
+#
+# Which access model to use: THIS script is the one for a Docker install (root or
+# non-root FreeSWITCH). The older group model (FS_GID + provision-fs-ownership.sh)
+# is optional: with a non-root FreeSWITCH, make-env.sh still sets FS_GID so
+# enrs-backend joins the FreeSWITCH group, but provision-fs-ownership.sh is not
+# needed. If someone runs it anyway the two do not conflict (it only adds the group
+# + setgid on the ENRS folders; the ACLs here stay in place).
+#
 # Safe to re-run. Needs the 'acl' package (the script installs it if missing).
 #
 # Usage (from the deploy folder, as root, after .env exists):

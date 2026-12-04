@@ -67,7 +67,10 @@ openssl x509 -in "${CERT}" -noout -checkend 2592000 >/dev/null || warn "The cert
 
 # ── 1. FreeSWITCH wss.pem ────────────────────────────────────────────────────
 TLS_DIR="${CONF}/tls"
-install -d -m 750 "${TLS_DIR}"
+if [[ ! -d "${TLS_DIR}" ]]; then
+  # New folder: give it FreeSWITCH's group (from FS_CONF_DIR) so a non-root FreeSWITCH can read wss.pem.
+  install -d -m 750 "${TLS_DIR}"; chgrp "$(stat -c %g "${CONF}")" "${TLS_DIR}"
+fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [[ -f "${TLS_DIR}/wss.pem" ]]; then
   cp -p "${TLS_DIR}/wss.pem" "${TLS_DIR}/wss.pem.bak-${STAMP}"; chmod 600 "${TLS_DIR}/wss.pem.bak-${STAMP}"
