@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, PhoneCall, Users, Layers,
   Activity, BarChart3, Radio, ShieldCheck, Coffee, History, Headphones, Gauge, X, ClipboardCheck, ScrollText, Tv,
+  PhoneForwarded,
 } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth.js';
 
@@ -28,6 +29,7 @@ const BREAK_CODES_ITEM   = { to: '/break-codes',            label: 'Break Codes'
 const OUTCOMES_ITEM      = { to: '/disposition-codes',      label: 'Call Outcomes',   icon: ClipboardCheck };
 const ACTIVITY_ITEM      = { to: '/activity-log',           label: 'Activity Log',    icon: ScrollText };
 const USERS_ITEM         = { to: '/users',                  label: 'User Management', icon: ShieldCheck };
+const CALLBACKS_ITEM     = { to: '/callbacks',              label: 'Callbacks',       icon: PhoneForwarded };
 
 // ── Navigation item styling (semantic tokens, theme-aware) ───────────────────
 // Light visual weight: quiet inactive items, one unmistakable active state
@@ -118,8 +120,11 @@ function SidebarContent({ onNavigate }) {
   const canManageOutcomes = isAdmin || perms.includes('manage_dispositions');
   const canViewActivity   = isAdmin || perms.includes('view_activity_log');
 
+  const canSeeCallbacks   = isAdmin || user?.role === 'supervisor';
+
   const navItems = [
     ...BASE_NAV,
+    ...(canSeeCallbacks ? [CALLBACKS_ITEM] : []),
     ...(canViewReports  ? [REPORTS_ITEM, AGENT_PERF_ITEM, BREAK_HISTORY_ITEM, CALL_HISTORY_ITEM] : []),
     ...(canManageBreaks ? [BREAK_CODES_ITEM] : []),
     ...(canManageOutcomes ? [OUTCOMES_ITEM] : []),

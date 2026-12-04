@@ -122,3 +122,26 @@ export function toBusinessDateStr(v) {
   if (Number.isNaN(t)) return null;
   return new Date(t).toISOString().slice(0, 10);
 }
+
+/**
+ * The absolute UTC instant of a local wall-clock time (minutes after midnight) on the
+ * given calendar date in `tz`. Same fixed-point method as zonedMidnightUTC (DST-safe;
+ * a wall time that does not exist on a spring-forward day resolves to the instant just
+ * after the gap). Used by the callback calling-hours rules (M8 part 3).
+ * @returns {Date}
+ */
+export function zonedWallTimeUTC(year, month, day, minutes, tz) {
+  const target = Date.UTC(year, month - 1, day, 0, 0, 0, 0) + minutes * 60_000;
+  let utc = target;
+  utc = target - (wallClockMs(utc, tz) - utc);
+  utc = target - (wallClockMs(utc, tz) - utc);
+  return new Date(utc);
+}
+
+/** Local calendar date ('YYYY-MM-DD') and minutes after midnight of an instant in `tz`. */
+export function zonedDateAndMinutes(utcMs, tz) {
+  const wall = wallClockMs(utcMs, tz);
+  const d = new Date(wall);
+  const date = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  return { date, minutes: d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60 };
+}

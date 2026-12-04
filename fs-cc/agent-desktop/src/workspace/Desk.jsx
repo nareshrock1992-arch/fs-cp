@@ -20,6 +20,7 @@ import InteractionWorkspace from './InteractionWorkspace.jsx';
 import CallStrip from './CallStrip.jsx';
 import ColleaguesPanel from '../colleagues/ColleaguesPanel.jsx';
 import CallerHistoryCard from '../callerHistory/CallerHistoryCard.jsx';
+import CallbacksCard from '../callbacks/CallbacksCard.jsx';
 import ShortcutHelp from '../shortcuts/ShortcutHelp.jsx';
 import { shortcutFor, allowedActions } from '../shortcuts/shortcuts.js';
 import { startRingAlert } from '../alerts/ringAlert.js';
@@ -85,6 +86,8 @@ export default function Desk({ phone, data, actions, theme, nav }) {
   const controllable = Boolean(showConsole && interaction?.controllable);
   const ringingHere = controllable && ixStatus === 'ringing';
   const [helpOpen, setHelpOpen] = useState(false);
+  // M8 part 3a: the wrap-up panel asks the Callbacks card to open its schedule form.
+  const [scheduleRequest, setScheduleRequest] = useState(null);
   const [statusMenuRequest, setStatusMenuRequest] = useState(0);
   const closeHelp = useCallback(() => setHelpOpen(false), []);
   const shortcutCtx = useRef(null);
@@ -132,6 +135,8 @@ export default function Desk({ phone, data, actions, theme, nav }) {
     <>
       <CustomerPanel interaction={result.interaction} />
       <CallerHistoryCard interaction={result.interaction} />
+      <CallbacksCard interaction={result.interaction} scheduleRequest={scheduleRequest}
+        onDial={(n) => setDialRequest({ number: n, at: Date.now() })} />
       <ColleaguesPanel phone={showConsole ? phone : null} interaction={result.interaction} />
       <QueueSummary queues={queues} />
     </>
@@ -199,7 +204,8 @@ export default function Desk({ phone, data, actions, theme, nav }) {
             </div>
           )}
           <div className="space-y-4 min-w-0">
-            <WrapUpPanel agentStatus={agentStatus} agentState={agent?.state} wrapUpSeconds={wrapUpSeconds} />
+            <WrapUpPanel agentStatus={agentStatus} agentState={agent?.state} wrapUpSeconds={wrapUpSeconds}
+              onScheduleCallback={(p) => setScheduleRequest({ ...p, at: Date.now() })} />
             <InteractionWorkspace
               result={result}
               phone={phone}

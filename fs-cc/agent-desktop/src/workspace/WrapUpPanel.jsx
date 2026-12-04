@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ClipboardCheck, Loader2, CheckCircle2 } from 'lucide-react';
 import { api } from '../api/client.js';
 import { formatDuration, useElapsed } from './format.js';
+import { isCallbackOutcome } from '../callbacks/callbacks.js';
 
 /**
  * WrapUpPanel — after-call work (M1): outcome (required) + notes (optional), then
@@ -28,7 +29,7 @@ function callLabel(c) {
   return `${who}${c.queue_name ? ` · ${c.queue_name.split('@')[0]}` : ''}`;
 }
 
-export default function WrapUpPanel({ agentStatus, agentState, wrapUpSeconds }) {
+export default function WrapUpPanel({ agentStatus, agentState, wrapUpSeconds, onScheduleCallback }) {
   const [calls, setCalls] = useState([]);
   const [notesMax, setNotesMax] = useState(2000);
   const [selected, setSelected] = useState(null);          // call_uuid chosen from "earlier calls"
@@ -127,6 +128,17 @@ export default function WrapUpPanel({ agentStatus, agentState, wrapUpSeconds }) 
 
   const canReady = isLatest && inWrapUp && saved && agentStatus === 'Available' && !editing;
 
+  // M8 part 3a: promise a callback for this call (pre-filled in the Callbacks card).
+  const scheduleCallback = () => onScheduleCallback?.({
+    number: target.ani || '', name: target.caller_name || '', queue: target.queue_name || '',
+    origin_call_uuid: target.call_uuid,
+  });
+  function pickOutcome(value) {
+    setCode(value); setError(null);
+    const opt = options.find((o) => o.code === value);
+    if (opt && isCallbackOutcome(opt.name || opt.code)) scheduleCallback();
+  }
+
   return (
     <section aria-label="Wrap-up"
       className="rounded-lg border border-panel-border bg-panel-surface px-4 py-3 space-y-3">
@@ -159,7 +171,7 @@ export default function WrapUpPanel({ agentStatus, agentState, wrapUpSeconds }) 
           <label className="block text-xs font-medium text-ink-dim" htmlFor="wrapup-outcome">
             Outcome <span className="text-status-error">*</span>
           </label>
-          <select id="wrapup-outcome" value={code} onChange={(e) => { setCode(e.target.value); setError(null); }}
+          <select id="wrapup-outcome" value={code} onChange={(e) => pickOutcome(e.target.value)}
             className="w-full rounded-md border border-panel-border bg-panel-bg px-2 py-1.5 text-sm text-ink"
             aria-required="true">
             <option value="">Choose an outcome…</option>
@@ -207,6 +219,11 @@ export default function WrapUpPanel({ agentStatus, agentState, wrapUpSeconds }) 
         <p className="text-xs text-ink-faint">Save the outcome to use “Ready now”.</p>
       )}
       {error && <p className="text-xs text-status-error" role="alert">{error}</p>}
+      {onScheduleCallback && (
+        <button type="button" onClick={scheduleCallback} className="text-xs text-brand hover:underline">
+          Schedule a callback for this caller
+        </button>
+      )}
 
       {others.length > 0 && (
         <div className="border-t border-panel-border pt-2">
