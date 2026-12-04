@@ -41,11 +41,11 @@ export default function Login() {
 
         {/* Brand */}
         <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center h-14 w-14 rounded-2xl bg-brand shadow-lamp-blue mb-5">
+          <div className="inline-flex items-center justify-center h-14 w-14 rounded-2xl bg-brand mb-5">
             <Radio size={24} className="text-white" />
           </div>
-          <h1 className="font-display font-bold text-2xl tracking-wide text-ink">Switchboard</h1>
-          <p className="text-sm text-ink-faint mt-1">FreeSWITCH Contact Center</p>
+          <h1 className="font-display font-bold text-2xl text-ink">Switchboard</h1>
+          <p className="text-sm text-ink-faint mt-1">SIPCommunication Contact Center</p>
         </div>
 
         {/* Card */}
@@ -63,7 +63,7 @@ export default function Login() {
           <form onSubmit={handleSubmit} noValidate className="space-y-4">
             {/* Username */}
             <div>
-              <label className="block text-[11px] font-semibold text-ink-faint mb-1.5 uppercase tracking-widest">
+              <label className="block text-[0.6875rem] font-semibold text-ink-faint mb-1.5">
                 Username
               </label>
               <input
@@ -79,7 +79,7 @@ export default function Login() {
 
             {/* Password */}
             <div>
-              <label className="block text-[11px] font-semibold text-ink-faint mb-1.5 uppercase tracking-widest">
+              <label className="block text-[0.6875rem] font-semibold text-ink-faint mb-1.5">
                 Password
               </label>
               <div className="relative">
@@ -106,7 +106,7 @@ export default function Login() {
             <button
               type="submit"
               disabled={loading}
-              className="btn-primary w-full py-2.5 mt-1 shadow-lamp-blue"
+              className="btn-primary w-full py-2.5 mt-1"
             >
               {loading
                 ? <span className="h-4 w-4 rounded-full border-2 border-white/30 border-t-white animate-spin" />
@@ -116,8 +116,8 @@ export default function Login() {
           </form>
         </div>
 
-        <p className="text-center text-[11px] text-ink-faint mt-5">
-          FreeSWITCH ACD · Avaya Aura Gateway
+        <p className="text-center text-[0.6875rem] text-ink-faint mt-5">
+          SIPCommunication ACD · Avaya Aura Gateway
         </p>
       </div>
     </div>

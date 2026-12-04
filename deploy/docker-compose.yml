@@ -199,6 +199,13 @@ services:
       # Socket.IO — must match VITE_SOCKET_PATH build arg in cc-frontend and agent-desktop
       SOCKET_PATH: ${CC_SOCKET_PATH}
 
+      # Browser phone (WebRTC) — CC customer telephony mode. Default EXTERNAL_PBX = browser
+      # phone off, no SIP relay (same behaviour as before). FREESWITCH_WEBRTC or HYBRID needs
+      # SIP_RELAY_UPSTREAM_URL (the FreeSWITCH WSS address); nginx /cc/api/ already forwards
+      # WebSocket upgrades and X-Real-IP for the relay at /cc/api/sip-relay.
+      TELEPHONY_MODE: ${TELEPHONY_MODE:-EXTERNAL_PBX}
+      SIP_RELAY_UPSTREAM_URL: ${SIP_RELAY_UPSTREAM_URL:-}
+
       # First-boot admin bootstrap (used only if no admin user exists in the CC DB).
       # Leave unset after first deploy — the entrypoint exits immediately if one exists.
       CC_INITIAL_ADMIN_USERNAME: ${CC_INITIAL_ADMIN_USERNAME}

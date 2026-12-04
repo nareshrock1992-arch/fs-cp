@@ -16,13 +16,19 @@ const STRATEGIES = [
   { value: 'ring-all',                    label: 'Ring All' }
 ];
 
-const EMPTY_FORM = { name: '', displayName: '', strategy: 'longest-idle-agent', maxWaitTime: 300, maxQueueSize: 50 };
+const EMPTY_FORM = { name: '', displayName: '', strategy: 'longest-idle-agent', maxWaitTime: 300, maxQueueSize: 50, agentNoAnswerStatus: 'On Break', slaSeconds: 20 };
+
+// Queue auto-action after max-no-answer → mod_callcenter agent-no-answer-status.
+const NO_ANSWER_STATUSES = ['Available', 'On Break', 'Logged Out'];
+// Admin-settable mod_callcenter tier states (UNVERIFIED vs installed FS version).
+const TIER_STATES = ['Ready', 'Standby', 'No Answer'];
 
 export default function Queues() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
 
   const [queues, setQueues]       = useState([]);
+  const [drift, setDrift]         = useState(null);
   const [allAgents, setAllAgents] = useState([]);
   const [loading, setLoading]     = useState(true);
   const [error, setError]         = useState(null);
@@ -35,6 +41,7 @@ export default function Queues() {
 
   const [tierQueue, setTierQueue]         = useState(null);
   const [tierAgentToAdd, setTierAgentToAdd] = useState('');
+  const [tierError, setTierError]         = useState(null);
 
   const load = useCallback(async () => {
     try {
@@ -42,6 +49,8 @@ export default function Queues() {
       setQueues(q);
       setAllAgents(a);
       setError(null);
+      // UI-1: non-fatal — the page still works if the drift check fails.
+      QueuesApi.drift().then(setDrift).catch(() => setDrift(null));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -61,7 +70,8 @@ export default function Queues() {
   function openEdit(q) {
     setEditingName(q.name);
     setForm({ name: q.name, displayName: q.display_name, strategy: q.strategy,
-              maxWaitTime: q.max_wait_time, maxQueueSize: q.max_queue_size });
+              maxWaitTime: q.max_wait_time, maxQueueSize: q.max_queue_size,
+              agentNoAnswerStatus: q.agent_no_answer_status || 'On Break', slaSeconds: q.sla_seconds ?? 20 });
     setFormError(null);
     setModalOpen(true);
   }
@@ -113,11 +123,29 @@ export default function Queues() {
     load();
   }
 
+  // Change tier level / position / state for one agent. state is runtime-only
+  // (applied to FreeSWITCH, not persisted). Surfaces FreeSWITCH sync failures.
+  async function handleSetTier(agentId, payload) {
+    try {
+      const r = await QueuesApi.setTier(tierQueue.name, agentId, payload);
+      if (r && r.fs_synced === false) {
+        setTierError(`Saved in DB, but SIPCommunication did not sync: ${r.fs_error || 'unknown error'}`);
+      } else {
+        setTierError(null);
+      }
+    } catch (err) {
+      setTierError(err.response?.data?.error || err.message);
+    }
+    const refreshed = await QueuesApi.get(tierQueue.name);
+    setTierQueue(refreshed);
+    load();
+  }
+
   const availableToAdd = tierQueue
     ? allAgents.filter((a) => !tierQueue.agents.some((t) => t.agent_id === a.agent_id))
     : [];
 
-  const thClass = 'pb-2.5 font-display font-medium dark:text-ink-faint text-gray-400 text-[11px] uppercase tracking-widest';
+  const thClass = 'th whitespace-nowrap';
 
   return (
     <div className="space-y-4">
@@ -129,18 +157,41 @@ export default function Queues() {
         </div>
       )}
 
+      {drift?.drift?.length > 0 && (
+        <div role="alert" aria-label="Queue settings not applied"
+             className="rounded-md border border-amber-400/60 bg-amber-50 dark:bg-amber-500/10 p-3 text-sm">
+          <p className="font-semibold text-amber-800 dark:text-amber-300">
+            Some saved queue settings are not active in FreeSWITCH yet
+          </p>
+          <p className="mt-1 text-amber-800/90 dark:text-amber-200/80">
+            Calls follow the FreeSWITCH value until the queue configuration file is exported and reloaded.
+          </p>
+          <ul className="mt-2 space-y-0.5 text-amber-900 dark:text-amber-100">
+            {drift.drift.map((d) => (
+              <li key={`${d.queue}-${d.field}`}>
+                <span className="font-mono">{d.queue}</span>: {d.field.replace(/_/g, ' ')} — saved <b>{d.db}</b>, running <b>{d.fs}</b>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {drift && drift.eslConnected === false && (
+        <p className="text-xs text-amber-700 dark:text-amber-300">FreeSWITCH is not connected, so queue settings could not be checked.</p>
+      )}
+
       <Panel>
-        {loading && <p className="text-sm dark:text-ink-dim text-gray-500">Loading queues…</p>}
+        {loading && <p className="text-sm text-ink-dim">Loading queues…</p>}
         {error   && <p className="text-sm text-lamp-alert">{error}</p>}
         {!loading && !error && queues.length === 0 && (
           <EmptyState icon={Layers} title="No queues configured yet" body="Add a queue to start routing calls." />
         )}
         {!loading && !error && queues.length > 0 && (
-          <table className="w-full text-sm">
+          <table className="data-table">
             <thead>
-              <tr className={`text-left border-b dark:border-panel-border border-gray-100`}>
+              <tr className={`text-left border-b dark:border-panel-border border-border`}>
                 <th className={thClass}>Queue</th>
                 <th className={thClass}>Strategy</th>
+                <th className={thClass}>Service Level</th>
                 <th className={thClass}>Max Wait</th>
                 <th className={thClass}>Max Size</th>
                 {isAdmin && <th className={`${thClass} text-right`}>Actions</th>}
@@ -148,30 +199,33 @@ export default function Queues() {
             </thead>
             <tbody>
               {queues.map((q) => (
-                <tr key={q.name} className="border-b dark:border-panel-border/60 border-gray-50 last:border-0">
-                  <td className="py-3">
-                    <p className="font-medium dark:text-ink text-gray-800">{q.display_name}</p>
-                    <p className="text-[11px] dark:text-ink-faint text-gray-400 font-mono">{q.name}</p>
+                <tr key={q.name} className="border-b dark:border-panel-border/60 border-border last:border-0">
+                  <td className="td">
+                    <p className="font-medium text-ink">{q.display_name}</p>
+                    <p className="text-[0.6875rem] text-ink-faint font-mono">{q.name}</p>
                   </td>
-                  <td className="py-3 dark:text-ink-dim text-gray-500">
+                  <td className="td text-ink-dim">
                     {STRATEGIES.find((s) => s.value === q.strategy)?.label || q.strategy}
                   </td>
-                  <td className="py-3 font-mono tnum dark:text-ink-dim text-gray-500">{q.max_wait_time}s</td>
-                  <td className="py-3 font-mono tnum dark:text-ink-dim text-gray-500">{q.max_queue_size}</td>
+                  <td className="td font-mono tnum text-ink-dim">{q.sla_seconds != null ? `answer within ${q.sla_seconds}s` : '—'}</td>
+                  <td className="td font-mono tnum text-ink-dim">{Number(q.max_wait_time) === 0 ? 'no limit' : `${q.max_wait_time}s`}</td>
+                  <td className="td font-mono tnum text-ink-dim">{q.max_queue_size}</td>
                   {isAdmin && (
-                    <td className="py-3">
+                    <td className="td">
                       <div className="flex justify-end gap-1.5">
                         <button onClick={() => openTiers(q.name)}
-                          className="p-1.5 rounded-lg dark:text-ink-dim text-gray-400 hover:text-gray-800 dark:hover:text-ink hover:bg-gray-100 dark:hover:bg-panel-raised transition-colors"
+                          className="p-1.5 rounded-lg dark:text-ink-dim text-ink-faint hover:text-ink dark:hover:text-ink hover:bg-surface-2 dark:hover:bg-panel-raised transition-colors"
                           title="Manage agents">
                           <Users2 size={14} />
                         </button>
                         <button onClick={() => openEdit(q)}
-                          className="p-1.5 rounded-lg dark:text-ink-dim text-gray-400 hover:text-gray-800 dark:hover:text-ink hover:bg-gray-100 dark:hover:bg-panel-raised transition-colors">
+                          className="p-1.5 rounded-lg dark:text-ink-dim text-ink-faint hover:text-ink dark:hover:text-ink hover:bg-surface-2 dark:hover:bg-panel-raised transition-colors"
+                          title="Edit queue" aria-label={`Edit queue ${q.display_name || q.name}`}>
                           <Pencil size={14} />
                         </button>
                         <button onClick={() => handleDelete(q.name)}
-                          className="p-1.5 rounded-lg dark:text-ink-dim text-gray-400 hover:text-lamp-alert hover:bg-lamp-alert/10 transition-colors">
+                          className="p-1.5 rounded-lg dark:text-ink-dim text-ink-faint hover:text-lamp-alert hover:bg-lamp-alert/10 transition-colors"
+                          title="Delete queue" aria-label={`Delete queue ${q.display_name || q.name}`}>
                           <Trash2 size={14} />
                         </button>
                       </div>
@@ -200,7 +254,7 @@ export default function Queues() {
       >
         <form id="queue-form" onSubmit={handleSave}>
           {formError && <p className="text-sm text-lamp-alert mb-4">{formError}</p>}
-          <FormField label="Queue Name" hint="FreeSWITCH queue identifier, e.g. support@default">
+          <FormField label="Queue Name" hint="SIPCommunication queue identifier, e.g. support@default">
             <input required disabled={Boolean(editingName)} value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
               className={inputClass} placeholder="support@default" />
@@ -219,8 +273,13 @@ export default function Queues() {
               ))}
             </select>
           </FormField>
-          <div className="grid grid-cols-2 gap-x-4">
-            <FormField label="Max Wait Time (sec)">
+          <FormField label="Service level target (sec)" hint="Calls answered within this time count as meeting the service level (common: 20).">
+            <input type="number" min="1" max="3600" step="1" required value={form.slaSeconds}
+              onChange={(e) => setForm({ ...form, slaSeconds: Number(e.target.value) })}
+              className={inputClass} aria-label="Service level target in seconds" />
+          </FormField>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4">
+            <FormField label="Max Wait Time (sec, 0 = no limit)">
               <input type="number" min="0" value={form.maxWaitTime}
                 onChange={(e) => setForm({ ...form, maxWaitTime: Number(e.target.value) })}
                 className={inputClass} />
@@ -231,6 +290,15 @@ export default function Queues() {
                 className={inputClass} />
             </FormField>
           </div>
+          <FormField label="Action after Max No Answer" hint="Agent status set by SIPCommunication when they miss max-no-answer calls (queue-level setting).">
+            <select value={form.agentNoAnswerStatus}
+              onChange={(e) => setForm({ ...form, agentNoAnswerStatus: e.target.value })}
+              className={inputClass}>
+              {NO_ANSWER_STATUSES.map((s) => (
+                <option key={s} value={s} className="dark:bg-panel-surface bg-white">{s}</option>
+              ))}
+            </select>
+          </FormField>
         </form>
       </Modal>}
 
@@ -243,6 +311,9 @@ export default function Queues() {
         >
           {tierQueue && (
             <div className="space-y-4">
+              {tierError && (
+                <p className="text-xs text-lamp-alert border border-lamp-alert/25 bg-lamp-alert/10 rounded-lg px-3 py-2">{tierError}</p>
+              )}
               <div className="flex gap-2">
                 <select value={tierAgentToAdd}
                   onChange={(e) => setTierAgentToAdd(e.target.value)}
@@ -261,24 +332,41 @@ export default function Queues() {
 
               <div className="space-y-2">
                 {tierQueue.agents.length === 0 && (
-                  <p className="text-sm dark:text-ink-dim text-gray-500">No agents assigned to this queue yet.</p>
+                  <p className="text-sm text-ink-dim">No agents assigned to this queue yet.</p>
                 )}
                 {tierQueue.agents.map((a) => (
                   <div key={a.agent_id}
-                    className="flex items-center justify-between rounded-lg border dark:border-panel-border border-gray-200 px-3 py-2">
+                    className="flex items-center justify-between rounded-lg border dark:border-panel-border border-border px-3 py-2">
                     <div className="flex items-center gap-3">
                       <StatusLamp status={a.status} showLabel={false} />
                       <div>
-                        <p className="text-sm font-medium dark:text-ink text-gray-800">{a.full_name}</p>
-                        <p className="text-[11px] dark:text-ink-faint text-gray-400 font-mono">
-                          {a.agent_id} · tier {a.level}.{a.position}
-                        </p>
+                        <p className="text-sm font-medium text-ink">{a.full_name}</p>
+                        <p className="text-[0.6875rem] text-ink-faint font-mono">{a.agent_id}</p>
                       </div>
                     </div>
-                    <button onClick={() => handleRemoveTier(a.agent_id)}
-                      className="p-1 rounded-lg dark:text-ink-faint text-gray-400 hover:text-lamp-alert hover:bg-lamp-alert/10 transition-colors">
-                      <X size={14} />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[0.6875rem] text-ink-faint">Lvl</label>
+                      <input type="number" min="1" max="10" defaultValue={a.level}
+                        onBlur={(e) => { const v = Number(e.target.value); if (v !== a.level) handleSetTier(a.agent_id, { level: v }); }}
+                        className={`${inputClass} w-14 py-1`} title="Tier level (lower tried first)" />
+                      <label className="text-[0.6875rem] text-ink-faint">Pos</label>
+                      <input type="number" min="1" max="100" defaultValue={a.position}
+                        onBlur={(e) => { const v = Number(e.target.value); if (v !== a.position) handleSetTier(a.agent_id, { position: v }); }}
+                        className={`${inputClass} w-14 py-1`} title="Tie-break position within a level" />
+                      <select defaultValue=""
+                        onChange={(e) => { if (e.target.value) { handleSetTier(a.agent_id, { state: e.target.value }); e.target.value = ''; } }}
+                        className={`${inputClass} w-28 py-1`} title="Set tier state (SIPCommunication runtime)">
+                        <option value="">Set state…</option>
+                        {TIER_STATES.map((s) => (
+                          <option key={s} value={s} className="dark:bg-panel-surface bg-white">{s}</option>
+                        ))}
+                      </select>
+                      <button onClick={() => handleRemoveTier(a.agent_id)}
+                        className="p-1 rounded-lg text-ink-faint hover:text-lamp-alert hover:bg-lamp-alert/10 transition-colors"
+                        title="Remove from queue">
+                        <X size={14} />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>

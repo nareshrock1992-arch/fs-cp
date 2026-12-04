@@ -1,50 +1,27 @@
+// StatusLamp — agent/tier state as dot + label (lamp) or tinted pill (badge).
+// Colours come from the shared `status.*` tokens so every screen uses the same
+// status language as StatusBadge / Live Operations (e.g. On Break is always
+// violet, On Call always blue). Labels are unchanged.
 const LAMP_MAP = {
-  Available:        { color: 'bg-lamp-available', glow: 'shadow-lamp-green', pulse: false,
-                      text: 'text-emerald-600 dark:text-lamp-available',
-                      badge: 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20',
-                      label: 'Available' },
-  'On Break':       { color: 'bg-lamp-break', glow: 'shadow-lamp-blue', pulse: false,
-                      text: 'text-blue-600 dark:text-lamp-break',
-                      badge: 'bg-blue-50 dark:bg-blue-500/10 border-blue-200 dark:border-blue-500/20',
-                      label: 'On Break' },
-  'Logged Out':     { color: 'bg-lamp-loggedout', glow: '', pulse: false,
-                      text: 'text-gray-500 dark:text-ink-dim',
-                      badge: 'bg-gray-100 dark:bg-panel-raised border-gray-200 dark:border-panel-border',
-                      label: 'Logged Out' },
-  Receiving:        { color: 'bg-lamp-live', glow: 'shadow-lamp-amber', pulse: true,
-                      text: 'text-amber-600 dark:text-lamp-live',
-                      badge: 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20',
-                      label: 'Ringing' },
-  'In a queue call':{ color: 'bg-lamp-live', glow: 'shadow-lamp-amber', pulse: true,
-                      text: 'text-amber-600 dark:text-lamp-live',
-                      badge: 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20',
-                      label: 'In Call' },
-  InQueue:          { color: 'bg-lamp-live', glow: 'shadow-lamp-amber', pulse: true,
-                      text: 'text-amber-600 dark:text-lamp-live',
-                      badge: 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20',
-                      label: 'In Queue' },
-  Waiting:          { color: 'bg-lamp-available', glow: 'shadow-lamp-green', pulse: false,
-                      text: 'text-emerald-600 dark:text-lamp-available',
-                      badge: 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20',
-                      label: 'Waiting' },
-  Abandoned:        { color: 'bg-lamp-alert', glow: 'shadow-lamp-red', pulse: false,
-                      text: 'text-red-600 dark:text-lamp-alert',
-                      badge: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-                      label: 'Abandoned' },
-  Offline:          { color: 'bg-lamp-alert', glow: '', pulse: false,
-                      text: 'text-red-600 dark:text-lamp-alert',
-                      badge: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-                      label: 'Offline' },
+  Available:        { color: 'bg-status-available', pulse: false, text: 'text-status-available', badge: 'bg-status-available/10 border-status-available/25', label: 'Available' },
+  'On Break':       { color: 'bg-status-onbreak',   pulse: false, text: 'text-status-onbreak',   badge: 'bg-status-onbreak/10 border-status-onbreak/25',     label: 'On Break' },
+  'Logged Out':     { color: 'bg-status-loggedout', pulse: false, text: 'text-status-loggedout', badge: 'bg-status-loggedout/10 border-status-loggedout/25', label: 'Logged Out' },
+  Receiving:        { color: 'bg-status-ringing',   pulse: true,  text: 'text-status-ringing',   badge: 'bg-status-ringing/10 border-status-ringing/25',     label: 'Ringing' },
+  'In a queue call':{ color: 'bg-status-oncall',    pulse: false, text: 'text-status-oncall',    badge: 'bg-status-oncall/10 border-status-oncall/25',       label: 'In Call' },
+  InQueue:          { color: 'bg-status-waiting',   pulse: false, text: 'text-status-waiting',   badge: 'bg-status-waiting/10 border-status-waiting/25',     label: 'In Queue' },
+  Waiting:          { color: 'bg-status-available', pulse: false, text: 'text-status-available', badge: 'bg-status-available/10 border-status-available/25', label: 'Waiting' },
+  Abandoned:        { color: 'bg-status-abandoned', pulse: false, text: 'text-status-abandoned', badge: 'bg-status-abandoned/10 border-status-abandoned/25', label: 'Abandoned' },
+  Offline:          { color: 'bg-status-error',     pulse: false, text: 'text-status-error',     badge: 'bg-status-error/10 border-status-error/25',         label: 'Offline' },
 };
 
 const FALLBACK = {
-  color: 'bg-gray-400 dark:bg-ink-faint', glow: '', pulse: false,
-  text: 'text-gray-500 dark:text-ink-dim',
-  badge: 'bg-gray-100 dark:bg-panel-raised border-gray-200 dark:border-panel-border',
+  color: 'bg-status-loggedout', pulse: false,
+  text: 'text-ink-dim',
+  badge: 'bg-surface-2 border-border',
   label: '',
 };
 
-const DOT_SIZE = { sm: 'h-2 w-2', md: 'h-2.5 w-2.5', lg: 'h-3 w-3' };
+const DOT_SIZE = { sm: 'h-2 w-2', md: 'h-2 w-2', lg: 'h-2.5 w-2.5' };
 
 // lamp — classic dot + text inline
 // badge — pill badge with background (for tables, cards)
@@ -54,8 +31,8 @@ export default function StatusLamp({ status, label, size = 'md', showLabel = tru
 
   if (variant === 'badge') {
     return (
-      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full
-        text-[11px] font-semibold border ${cfg.badge} ${cfg.text}`}>
+      <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full whitespace-nowrap
+        text-[0.6875rem] font-semibold border ${cfg.badge} ${cfg.text}`}>
         <span
           className={`rounded-full h-1.5 w-1.5 shrink-0 ${cfg.color}
             ${cfg.pulse ? 'animate-pulse-soft' : ''}`}
@@ -67,14 +44,14 @@ export default function StatusLamp({ status, label, size = 'md', showLabel = tru
   }
 
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex items-center gap-2 whitespace-nowrap">
       <span
         className={`rounded-full shrink-0 ${DOT_SIZE[size] ?? DOT_SIZE.md}
-          ${cfg.color} ${cfg.glow} ${cfg.pulse ? 'animate-pulse-soft' : ''}`}
+          ${cfg.color} ${cfg.pulse ? 'animate-pulse-soft' : ''}`}
         aria-hidden="true"
       />
       {showLabel && (
-        <span className={`text-xs font-semibold tracking-wide ${cfg.text}`}>
+        <span className={`text-xs font-semibold ${cfg.text}`}>
           {displayLabel}
         </span>
       )}

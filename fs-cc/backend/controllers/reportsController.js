@@ -1,6 +1,10 @@
 import { query } from '../db/pool.js';
 import { config } from '../config/index.js';
 import { businessToday, businessDayRange, shiftDate, toBusinessDateStr } from '../utils/timezone.js';
+import { answered, abandoned, agentMissedExists, slaPct } from '../services/metricsSql.js';
+
+// Threshold for per-queue SLA in reports: the queue's service level target (20 s if the queue row is gone).
+const SLA_THRESHOLD_BY_QUEUE = 'COALESCE((SELECT sla_seconds FROM queues WHERE name = c.queue_name LIMIT 1), 20)';
 
 // Half-open UTC range for a report request. `from`/`to` are business CALENDAR
 // dates (YYYY-MM-DD) interpreted in BUSINESS_TIMEZONE, not UTC and not the
@@ -22,57 +26,45 @@ export async function queuePerformance(req, res) {
     `SELECT
        c.queue_name,
        COUNT(*)::INT                                                              AS offered,
-       COUNT(*) FILTER (WHERE c.disposition = 'answered')::INT                   AS answered,
+       COUNT(*) FILTER (WHERE ${answered('c')})::INT                   AS answered,
        -- abandoned_queue: abandoned AND NOT agent-missed (complement of
        -- abandoned_agent over abandoned, so queue+agent === direct abandoned).
        -- Keyed on missed=true (NOT bare EXISTS agent_history) so a stale
        -- offering row (missed=false) is counted here, never dropped from both.
        COUNT(*) FILTER (
-         WHERE c.abandoned = true
-           AND NOT EXISTS (
-             SELECT 1 FROM agent_history ah
-             WHERE ah.call_uuid = c.call_uuid AND ah.missed = true
-           )
+         WHERE ${abandoned('c')}
+           AND NOT ${agentMissedExists('c', 'ah')}
        )::INT                                                                     AS abandoned_queue,
        -- abandoned_agent: at least one agent was offered but did not answer
        COUNT(*) FILTER (
-         WHERE c.abandoned = true
-           AND EXISTS (
-             SELECT 1 FROM agent_history ah
-             WHERE ah.call_uuid = c.call_uuid AND ah.missed = true
-           )
+         WHERE ${abandoned('c')}
+           AND ${agentMissedExists('c', 'ah')}
        )::INT                                                                     AS abandoned_agent,
        -- total abandoned (for abandon_rate_pct)
-       COUNT(*) FILTER (WHERE c.abandoned = true)::INT                           AS abandoned,
-       COALESCE(AVG(c.wait_seconds) FILTER (WHERE c.disposition = 'answered'), 0)::INT
+       COUNT(*) FILTER (WHERE ${abandoned('c')})::INT                           AS abandoned,
+       COALESCE(AVG(c.wait_seconds) FILTER (WHERE ${answered('c')}), 0)::INT
                                                                                   AS asa_seconds,
-       COALESCE(AVG(c.talk_seconds) FILTER (WHERE c.disposition = 'answered'), 0)::INT
+       COALESCE(AVG(c.talk_seconds) FILTER (WHERE ${answered('c')}), 0)::INT
                                                                                   AS aht_seconds,
        COALESCE(
-         100.0 * COUNT(*) FILTER (WHERE c.abandoned = true) / NULLIF(COUNT(*), 0),
+         100.0 * COUNT(*) FILTER (WHERE ${abandoned('c')}) / NULLIF(COUNT(*), 0),
          0
        )::NUMERIC(5,1)                                                            AS abandon_rate_pct,
        -- SLA: answered-within-threshold / (answered + abandoned)
-       COALESCE(
-         100.0
-         * COUNT(*) FILTER (
-             WHERE c.disposition = 'answered'
-               AND c.wait_seconds <= COALESCE(
-                 (SELECT max_wait_time FROM queues WHERE name = c.queue_name LIMIT 1), 300)
-           )
-         / NULLIF(
-             COUNT(*) FILTER (WHERE c.disposition = 'answered') +
-             COUNT(*) FILTER (WHERE c.abandoned = true),
-             0),
-         0
-       )::NUMERIC(5,1)                                                            AS sla_pct
+       ${slaPct({ thr: SLA_THRESHOLD_BY_QUEUE })}                                 AS sla_pct
      FROM calls c
      WHERE c.start_time >= $1 AND c.start_time < $2 AND c.queue_name IS NOT NULL
      GROUP BY c.queue_name
      ORDER BY offered DESC`,
     [from, to]
   );
-  res.json(rows);
+  // Phase 3B-A additive: canonical avg-talk field in seconds. Equals the existing
+  // (misleadingly named) aht_seconds EXACTLY — aht_seconds is retained and NOT
+  // redefined as true AHT.
+  res.json(rows.map(r => ({
+    ...r,
+    avg_talk_seconds: r.aht_seconds == null ? null : Number(r.aht_seconds),
+  })));
 }
 
 export async function agentPerformance(req, res) {
@@ -105,13 +97,93 @@ export async function agentPerformance(req, res) {
        ROUND(
          COALESCE(SUM(ah.talk_seconds) FILTER (WHERE ah.missed = false)::NUMERIC / 60.0, 0),
          2
-       )                                                                     AS total_talk_min
+       )                                                                     AS total_talk_min,
+       -- Duration-bug fix: emit integer SECONDS directly from talk_seconds,
+       -- aligned with agentPerformanceDaily below. Previously avg_talk_seconds/
+       -- total_talk_seconds were reconstructed in JS as (avg_talk_min * 60),
+       -- which produced fractional/float values (e.g. 0.24 min * 60 = 14.4).
+       -- Same population/filters/date basis as avg_talk_min/total_talk_min.
+       COALESCE(ROUND(AVG(ah.talk_seconds) FILTER (WHERE ah.missed = false AND ah.talk_start IS NOT NULL)), 0)::INT
+                                                                             AS avg_talk_seconds,
+       COALESCE(SUM(ah.talk_seconds) FILTER (WHERE ah.missed = false), 0)::INT
+                                                                             AS total_talk_seconds,
+       -- ── AGENT-PERF-1 additive per-agent metrics (same population/date basis) ──
+       -- answer_rate = canonical calls_answered / calls_offered * 100 (offered legs).
+       COALESCE(
+         100.0 * COUNT(*) FILTER (WHERE ah.missed = false AND ah.talk_start IS NOT NULL)
+         / NULLIF(COUNT(*), 0),
+         0
+       )::NUMERIC(5,1)                                                        AS answer_rate,
+       -- Avg Ring = AVG(ring_seconds) across ALL offered legs; NULL ring excluded by AVG.
+       COALESCE(ROUND(AVG(ah.ring_seconds)), 0)::INT                          AS avg_ring_seconds,
+       -- Total Ring = SUM(ring_seconds) over the same population (NULLs ignored by SUM).
+       COALESCE(SUM(ah.ring_seconds), 0)::INT                                 AS total_ring_seconds
      FROM agent_history ah
      LEFT JOIN agents a ON a.agent_id = ah.agent_id
      WHERE ah.ring_start >= $1 AND ah.ring_start < $2
      GROUP BY ah.agent_id, a.full_name
      ORDER BY calls_answered DESC, calls_offered DESC`,
     [from, to]
+  );
+  // avg_talk_seconds / total_talk_seconds now come from the query as integer
+  // seconds (see SQL above); avg_talk_min / total_talk_min are retained unchanged.
+  res.json(rows);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT-PERF-2 — per-agent DAILY aggregation for the Individual Agent Performance
+// Dashboard. Uses the EXACT canonical predicates + date basis as agentPerformance
+// (ring_start; business-tz half-open [from,to)), so daily COUNTS reconcile with the
+// range-level /reports/agent-performance totals:
+//   SUM(daily calls_offered/answered/missed) === range calls_offered/answered/missed.
+// Averages (answer_rate, avg_talk_seconds, avg_ring_seconds) are PER-DAY and must
+// NOT be summed across days — recompute them from the daily totals when aggregating.
+// Business-day buckets use the same `date_trunc('day', <ts> AT TIME ZONE tz)` pattern
+// as callVolumeByDay. Unresolved offerings (missed=false AND talk_start NULL) are
+// preserved exactly (they count in calls_offered, not in answered/missed).
+//   query: from, to (business dates); agent (optional agent_id filter)
+// ─────────────────────────────────────────────────────────────────────────────
+export async function agentPerformanceDaily(req, res) {
+  const { from, to } = dateRange(req);
+  const params = [from, to, config.businessTimezone];
+  let agentFilter = '';
+  if (req.query.agent) {
+    params.push(String(req.query.agent).trim());
+    agentFilter = `AND ah.agent_id = $${params.length}`;
+  }
+
+  const { rows } = await query(
+    `SELECT
+       -- Business-local day as a plain 'YYYY-MM-DD' STRING. Previously this was
+       -- ::date, which node-pg parses to a JS Date and Express serializes to a
+       -- full ISO timestamp (e.g. 2026-09-27T21:00:00.000Z), producing broken
+       -- chart x-axis labels. to_char keeps it a clean, tz-stable date string.
+       to_char(date_trunc('day', ah.ring_start AT TIME ZONE $3), 'YYYY-MM-DD') AS day,
+       ah.agent_id,
+       a.full_name,
+       COUNT(*)::INT                                                     AS calls_offered,
+       COUNT(*) FILTER (WHERE ah.missed = false AND ah.talk_start IS NOT NULL)::INT
+                                                                         AS calls_answered,
+       COUNT(*) FILTER (WHERE ah.missed = true)::INT                     AS calls_missed,
+       COALESCE(
+         100.0 * COUNT(*) FILTER (WHERE ah.missed = false AND ah.talk_start IS NOT NULL)
+         / NULLIF(COUNT(*), 0), 0
+       )::NUMERIC(5,1)                                                    AS answer_rate,
+       -- Avg Talk = AVG(talk) over answered legs (seconds); Total Talk = SUM over non-missed.
+       COALESCE(ROUND(AVG(ah.talk_seconds) FILTER (WHERE ah.missed = false AND ah.talk_start IS NOT NULL)), 0)::INT
+                                                                         AS avg_talk_seconds,
+       COALESCE(SUM(ah.talk_seconds) FILTER (WHERE ah.missed = false), 0)::INT
+                                                                         AS total_talk_seconds,
+       -- Avg Ring = AVG(ring_seconds) over ALL offered legs (NULL excluded by AVG); Total Ring = SUM.
+       COALESCE(ROUND(AVG(ah.ring_seconds)), 0)::INT                     AS avg_ring_seconds,
+       COALESCE(SUM(ah.ring_seconds), 0)::INT                            AS total_ring_seconds
+     FROM agent_history ah
+     LEFT JOIN agents a ON a.agent_id = ah.agent_id
+     WHERE ah.ring_start >= $1 AND ah.ring_start < $2
+       ${agentFilter}
+     GROUP BY day, ah.agent_id, a.full_name
+     ORDER BY day ASC, ah.agent_id ASC`,
+    params
   );
   res.json(rows);
 }
@@ -254,11 +326,7 @@ export async function exportReport(req, res) {
          COALESCE(AVG(c.wait_seconds) FILTER (WHERE c.disposition='answered'),0)::INT AS asa_seconds,
          COALESCE(AVG(c.talk_seconds) FILTER (WHERE c.disposition='answered'),0)::INT AS aht_seconds,
          COALESCE(100.0*COUNT(*) FILTER (WHERE c.abandoned=true)/NULLIF(COUNT(*),0),0)::NUMERIC(5,1) AS abandon_rate_pct,
-         COALESCE(100.0
-           * COUNT(*) FILTER (WHERE c.disposition='answered' AND c.wait_seconds <= COALESCE(
-               (SELECT max_wait_time FROM queues WHERE name=c.queue_name LIMIT 1),300))
-           / NULLIF(COUNT(*) FILTER (WHERE c.disposition='answered') +
-                    COUNT(*) FILTER (WHERE c.abandoned=true), 0), 0)::NUMERIC(5,1) AS sla_pct
+         ${slaPct({ thr: SLA_THRESHOLD_BY_QUEUE })} AS sla_pct
        FROM calls c WHERE c.start_time >= $1 AND c.start_time < $2 AND c.queue_name IS NOT NULL
        GROUP BY c.queue_name ORDER BY offered DESC`,
       [from, to]
@@ -425,6 +493,7 @@ export async function getCDRReport(req, res) {
     `SELECT
        ch.call_uuid,
        ch.ani,
+       ch.cid_name AS caller_name,
        ch.dnis,
        ch.queue_name,
 
@@ -452,6 +521,18 @@ export async function getCDRReport(req, res) {
            THEN ah_miss.ring_seconds
          ELSE NULL
        END AS ring_seconds,
+
+       -- ── Queue wait seconds (Phase 3B-A additive) ─────────────────────────
+       -- Canonical answered-call queue wait (queue entry to agent answer). NULL
+       -- when not applicable. The legacy ring_seconds column above (mixed
+       -- semantics: wait for answered, agent ring for missed) is unchanged.
+       CASE
+         WHEN ch.disposition = 'answered'
+              AND ch.agent_answer_time IS NOT NULL
+              AND ch.queue_enter_time  IS NOT NULL
+           THEN EXTRACT(EPOCH FROM (ch.agent_answer_time - ch.queue_enter_time))::INT
+         ELSE NULL
+       END AS queue_wait_seconds,
 
        -- ── Talk seconds ─────────────────────────────────────────────────────
        ch.talk_seconds,
@@ -497,9 +578,17 @@ export async function getCDRReport(req, res) {
        ch.start_time,
        ch.end_time,
        ch.ivr_path,
-       COALESCE(q.display_name, ch.queue_name) AS queue_display_name
+       COALESCE(q.display_name, ch.queue_name) AS queue_display_name,
+
+       -- ── Wrap-up outcome (M1) — NULL until the agent (or system) saves one ──
+       w.disposition_code AS outcome_code,
+       w.disposition_name AS outcome_name,
+       w.notes            AS outcome_notes,
+       w.source           AS outcome_source
 
      FROM call_history ch
+
+     LEFT JOIN call_wrapups w ON w.call_uuid = ch.call_uuid
 
      -- Agent who answered: join directly on calls.agent_id (most reliable source)
      LEFT JOIN agents a_ans ON a_ans.agent_id = ch.agent_id

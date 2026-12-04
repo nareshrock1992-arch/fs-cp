@@ -5,6 +5,9 @@ import { config } from '../config/index.js';
 
 let io = null;
 
+// Room joined by every socket that authenticated (agent, admin or supervisor).
+export const SUBSCRIBERS = 'subscribers';
+
 // Events broadcast to ALL connected clients (admin + agent desktops)
 const BROADCAST_EVENTS = [
   'esl:status',
@@ -64,6 +67,7 @@ export function initSocket(httpServer, corsOrigin) {
         const decoded = jwt.verify(token, config.jwt.secret);
         if (decoded.role !== 'agent') return;
         socket.join(`agent:${decoded.agentId}`);
+        socket.join(SUBSCRIBERS);
         socket.agentId = decoded.agentId;
         socket.emit('agent:authenticated', { agentId: decoded.agentId });
         console.log(`[socket] agent ${decoded.agentId} joined room agent:${decoded.agentId}`);
@@ -72,15 +76,63 @@ export function initSocket(httpServer, corsOrigin) {
       }
     });
 
+    // ── Supervisor / admin authentication (pre-queue monitor) ──────────────────
+    // Supervisor dashboards connect without auth today and receive the global
+    // BROADCAST_EVENTS. Pre-queue caller data must NOT ride that global channel,
+    // so a supervisor explicitly authenticates here (same JWT convention as the
+    // agent path) and joins the private `supervisors` room; pre-queue events are
+    // emitted ONLY to that room. Admin and supervisor are the roles that already
+    // access Live Operations. This is additive — it changes no existing event.
+    socket.on('supervisor:authenticate', ({ token } = {}) => {
+      if (!token) return socket.emit('supervisor:auth-failed');
+      try {
+        const decoded = jwt.verify(token, config.jwt.secret);
+        if (decoded.role !== 'admin' && decoded.role !== 'supervisor') {
+          return socket.emit('supervisor:auth-failed');
+        }
+        socket.join('supervisors');
+        socket.join(SUBSCRIBERS);
+        socket.isSupervisor = true;
+        socket.emit('supervisor:authenticated', { role: decoded.role });
+        console.log(`[socket] supervisor (${decoded.role}) joined room supervisors`);
+      } catch {
+        socket.emit('supervisor:auth-failed');
+      }
+    });
+
+    // SEC-5: on logout the client asks to leave every live-event room, so the
+    // open connection stops receiving caller data until someone signs in again.
+    socket.on('client:deauthenticate', () => {
+      if (socket.agentId) socket.leave(`agent:${socket.agentId}`);
+      socket.leave('supervisors');
+      socket.leave(SUBSCRIBERS);
+      socket.agentId = undefined;
+      socket.isSupervisor = false;
+      socket.emit('client:deauthenticated');
+    });
+
     socket.on('disconnect', () => {
       console.log(`[socket] client disconnected: ${socket.id}`);
     });
   });
 
+  // ── Pre-queue monitor events → authorized supervisors ONLY ────────────────
+  // Deliberately NOT added to BROADCAST_EVENTS. Payloads are already masked at
+  // the source (preQueueStore.publicView), so no raw caller identifier is sent.
+  ccEvents.on('prequeue:update', (payload) => {
+    io.to('supervisors').emit('prequeue:update', payload);
+  });
+  ccEvents.on('prequeue:remove', (payload) => {
+    io.to('supervisors').emit('prequeue:remove', payload);
+  });
+
   // ── Broadcast all normalized CC events to every connected client ──────────
   BROADCAST_EVENTS.forEach((eventName) => {
     ccEvents.on(eventName, (payload) => {
-      io.emit(eventName, payload);
+      // Only authenticated sockets (agents, admins, supervisors) receive call and
+      // agent events — payloads carry caller numbers. Unauthenticated sockets get
+      // esl:status only.
+      io.to(SUBSCRIBERS).emit(eventName, payload);
 
       // Also emit agent-specific events to the agent's private room
       const getAgentId = AGENT_TARGETED_EVENTS[eventName];

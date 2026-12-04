@@ -49,6 +49,11 @@ export const Users = {
 };
 
 // ---- Agents ----
+// Customer telephony mode (CP3) — read-only.
+export const Telephony = {
+  config: () => api.get('/telephony/config').then(r => r.data),
+};
+
 export const Agents = {
   list:      ()              => api.get('/agents').then(r => r.data),
   get:       (id)            => api.get(`/agents/${id}`).then(r => r.data),
@@ -64,17 +69,22 @@ export const Agents = {
 // ---- Queues ----
 export const Queues = {
   list:       ()              => api.get('/queues').then(r => r.data),
-  get:        (name)          => api.get(`/queues/${encodeURIComponent(name)}`).then(r => r.data),
+  drift:      ()              => api.get('/queues/drift').then(r => r.data),
+  get:       (name)          => api.get(`/queues/${encodeURIComponent(name)}`).then(r => r.data),
   create:     (payload)       => api.post('/queues', payload).then(r => r.data),
   update:     (name, payload) => api.put(`/queues/${encodeURIComponent(name)}`, payload).then(r => r.data),
   remove:     (name)          => api.delete(`/queues/${encodeURIComponent(name)}`),
   addTier:    (name, payload) => api.post(`/queues/${encodeURIComponent(name)}/tiers`, payload).then(r => r.data),
+  setTier:    (name, agentId, payload) => api.put(`/queues/${encodeURIComponent(name)}/tiers/${agentId}`, payload).then(r => r.data),
   removeTier: (name, agentId) => api.delete(`/queues/${encodeURIComponent(name)}/tiers/${agentId}`),
 };
 
 // ---- Live calls ----
 export const Calls = {
-  live: () => api.get('/calls/live').then(r => r.data),
+  live:     () => api.get('/calls/live').then(r => r.data),
+  prequeue: () => api.get('/calls/prequeue').then(r => r.data),
+  // Supervisor: end a call stuck in FreeSWITCH (audited server-side).
+  forceHangup: (callUuid) => api.post(`/calls/${encodeURIComponent(callUuid)}/force-hangup`).then(r => r.data),
 };
 
 // ---- Stats / Reports ----
@@ -83,11 +93,14 @@ export const Stats = {
   queues:       () => api.get('/stats/queues').then(r => r.data),
   businessDate: () => api.get('/stats/business-date').then(r => r.data),
   liveAgents:   () => api.get('/stats/live-agents').then(r => r.data),
+  callsTrend:   () => api.get('/stats/calls-trend').then(r => r.data),
+  utilization:  () => api.get('/stats/utilization-today').then(r => r.data),
 };
 
 export const Reports = {
   queuePerformance: (params) => api.get('/reports/queue-performance', { params }).then(r => r.data),
   agentPerformance: (params) => api.get('/reports/agent-performance', { params }).then(r => r.data),
+  agentDaily:       (params) => api.get('/reports/agent-daily',        { params }).then(r => r.data),
   ivrPaths:         (params) => api.get('/reports/ivr-paths',         { params }).then(r => r.data),
   callVolume:       (params) => api.get('/reports/call-volume',        { params }).then(r => r.data),
   cdr:              (params) => api.get('/reports/cdr',                { params }).then(r => r.data),
@@ -114,4 +127,17 @@ export const BreakCodes = {
   create:    (payload)     => api.post('/break-codes', payload).then(r => r.data),
   update:    (id, payload) => api.put(`/break-codes/${id}`, payload).then(r => r.data),
   setStatus: (id, active)  => api.patch(`/break-codes/${id}/status`, { active }).then(r => r.data),
+};
+
+// ---- Call outcomes / dispositions (requires manage_dispositions; admin implicit) ----
+export const Activity = {
+  list: (params) => api.get('/activity', { params }).then(r => r.data),
+};
+
+export const DispositionCodes = {
+  list:      ()                 => api.get('/disposition-codes').then(r => r.data),
+  create:    (payload)          => api.post('/disposition-codes', payload).then(r => r.data),
+  update:    (id, payload)      => api.put(`/disposition-codes/${id}`, payload).then(r => r.data),
+  setStatus: (id, active)       => api.patch(`/disposition-codes/${id}/status`, { active }).then(r => r.data),
+  setQueue:  (queueId, codeIds) => api.put(`/disposition-codes/queues/${queueId}`, { code_ids: codeIds }).then(r => r.data),
 };

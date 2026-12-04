@@ -2,129 +2,330 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ── Light-mode surface tokens ─────────────────────────────────────────────── */
-/* Dark-mode surfaces are defined as hex strings in tailwind.config.js.        */
-/* These @layer base overrides patch the light-mode raw-Tailwind values into   */
-/* the same token names so components need only one class each.                */
+/* ═══════════════════════════════════════════════════════════════════════════
+   FS-CC DESIGN SYSTEM — semantic token foundation (Phase 1)
+   ---------------------------------------------------------------------------
+   Single source of truth for both FS-CC applications:
+     • frontend/       (Supervisor / Admin)  ← this file
+     • agent-desktop/  (Agent Desktop)       ← mirrors these tokens
+   Tokens are stored as space-separated RGB triplets so Tailwind's
+   `rgb(var(--x) / <alpha-value>)` syntax enables opacity modifiers
+   (e.g. bg-surface/50, text-ink/70).
+   LIGHT is the default (:root). DARK overrides via `.dark` on <html>.
+   Legacy names (--panel-*, --ink-*, --brand*) alias the canonical tokens so
+   existing markup (185 usages across 21 files) keeps compiling unchanged.
+   ═════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  /* ── Brand / intent ──────────────────────────────────────────────── */
+  /* FS-CC identity: dark navy brand + FS-CC blue for primary actions,
+     active navigation and selection. Every intent colour is ≥4.5:1 on white
+     so it can be used for text as well as fills. */
+  --brand-navy:     20 38 61;     /* #14263D  brand mark / identity */
+  --primary:        37 99 235;    /* #2563EB  FS-CC blue — actions / active nav */
+  --primary-hover:  30 79 181;    /* #1E4FB5 */
+  --success:        18 128 92;    /* #12805C */
+  --warning:       180 83 9;      /* #B45309  amber — readable as text */
+  --danger:        196 43 43;     /* #C42B2B */
+  --info:           37 89 199;    /* #2559C7 */
+  --focus:          37 99 235;    /* #2563EB */
+
+  /* ── Surfaces ────────────────────────────────────────────────────── */
+  --bg:            243 246 250;   /* #F3F6FA  page background */
+  --surface:       255 255 255;   /* #FFFFFF  cards / sidebar */
+  --surface-2:     238 242 247;   /* #EEF2F7  table head / hover */
+  --surface-raised:247 249 252;   /* #F7F9FC  raised / inset areas */
+
+  /* ── Borders ─────────────────────────────────────────────────────── */
+  --border:        220 228 237;   /* #DCE4ED  subtle hairline */
+  --border-strong: 197 208 221;   /* #C5D0DD  inputs / dividers */
+
+  /* ── Text ────────────────────────────────────────────────────────── */
+  --text-primary:   23 35 52;     /* #172334  14.9:1 on white */
+  --text-secondary: 82 97 118;    /* #526176   6.4:1 */
+  --text-muted:    102 117 138;   /* #66758A   4.7:1 — still AA for labels */
+  --text-disabled: 154 166 181;   /* #9AA6B5  decorative / disabled only */
+
+  /* ── Contact-center status colours ───────────────────────────────────
+     Crisp, no glow. Consumed by StatusBadge/StatusLamp and charts. Light
+     values are text-safe (≥4.5:1 on white); dark overrides below.        */
+  --status-available:  18 128 92;    /* #12805C green-teal */
+  --status-oncall:     37 89 199;    /* #2559C7 blue       */
+  --status-ringing:   180 83 9;      /* #B45309 amber      */
+  --status-onbreak:   109 63 196;    /* #6D3FC4 violet     */
+  --status-loggedout: 102 117 138;   /* #66758A slate      */
+  --status-waiting:   180 83 9;      /* #B45309 amber      */
+  --status-abandoned: 196 43 43;     /* #C42B2B red        */
+  --status-noanswer:  194 65 12;     /* #C2410C orange     */
+  --status-error:     196 43 43;     /* #C42B2B red        */
+
+  /* ── Legacy aliases → canonical (do not add new usages of these) ───── */
+  --panel-bg:      var(--bg);
+  --panel-surface: var(--surface);
+  --panel-raised:  var(--surface-raised);
+  --panel-border:  var(--border);
+  --panel-accent:  var(--primary);
+  --ink:       var(--text-primary);
+  --ink-dim:   var(--text-secondary);
+  --ink-faint: var(--text-muted);
+}
+
+.dark {
+  --brand-navy:     20 38 61;     /* #14263D */
+  --primary:        37 99 235;    /* #2563EB  FS-CC blue (unchanged identity) */
+  --primary-hover:  30 79 181;    /* #1E4FB5 */
+  --success:        52 195 145;   /* #34C391 */
+  --warning:       240 164 58;    /* #F0A43A */
+  --danger:        240 106 106;   /* #F06A6A */
+  --info:          108 155 242;   /* #6C9BF2 */
+  --focus:          96 165 250;   /* #60A5FA  visible ring on dark */
+
+  --bg:             6 11 23;      /* #060B17 */
+  --surface:       11 18 32;      /* #0B1220 */
+  --surface-2:     17 27 46;      /* #111B2E */
+  --surface-raised:17 27 46;      /* #111B2E */
+
+  --border:        28 42 66;      /* #1C2A42 */
+  --border-strong: 42 58 86;      /* #2A3A56 */
+
+  --text-primary:  232 236 246;   /* #E8ECF6 */
+  --text-secondary:139 153 184;   /* #8B99B8 */
+  --text-muted:    133 146 172;   /* #8592AC  ≥5:1 on surface */
+  --text-disabled: 100 112 138;   /* #64708A  dimmer than muted, still readable */
+
+  /* Status colours — brighter tints so dots AND text stay legible on dark. */
+  --status-available:  52 195 145;   /* #34C391 */
+  --status-oncall:    108 155 242;   /* #6C9BF2 */
+  --status-ringing:   240 164 58;    /* #F0A43A */
+  --status-onbreak:   169 139 240;   /* #A98BF0 */
+  --status-loggedout: 140 153 176;   /* #8C99B0 */
+  --status-waiting:   240 164 58;    /* #F0A43A */
+  --status-abandoned: 240 106 106;   /* #F06A6A */
+  --status-noanswer:  242 138 74;    /* #F28A4A */
+  --status-error:     240 106 106;   /* #F06A6A */
+}
+
+/* ═══ Base ═══════════════════════════════════════════════════════════════ */
 @layer base {
   html {
-    font-family: 'Inter', sans-serif;
+    font-family: 'Inter', ui-sans-serif, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   body {
-    @apply bg-panel-bg dark:bg-panel-bg;
+    @apply bg-bg text-ink;
     min-height: 100vh;
   }
 }
 
-/* ── Global component utilities ─────────────────────────────────────────────── */
+/* ═══ Component primitives (token-driven; no dark: scatter) ═══════════════ */
 @layer components {
-  /* Card — the single canonical card container */
+  /* Card — the single canonical card container (8px radius, hairline border,
+     near-flat elevation). */
   .card {
-    @apply bg-white dark:bg-panel-surface border border-gray-200 dark:border-panel-border
-           rounded-xl shadow-card;
+    @apply bg-surface border border-border rounded-md shadow-card;
+  }
+  .dark .card {
+    @apply shadow-card-dark;
   }
 
-  /* Unified button primitives */
+  /* Button primitives — 8px radius, 36px tall, visible keyboard focus. */
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-brand
-           hover:bg-brand-dim text-white font-semibold text-sm px-4 py-2
-           transition-colors focus:outline-none focus:ring-2 focus:ring-brand/40
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-primary
+           hover:bg-primary-hover text-white font-semibold text-sm px-4 py-2
+           transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-focus/50
+           focus-visible:ring-offset-1 focus-visible:ring-offset-surface
            disabled:opacity-60 disabled:pointer-events-none;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg
-           border border-gray-200 dark:border-panel-border
-           bg-gray-50 dark:bg-panel-raised
-           text-gray-600 dark:text-ink-dim hover:text-gray-900 dark:hover:text-ink
+    @apply inline-flex items-center justify-center gap-2 rounded-md
+           border border-border-strong bg-surface
+           text-ink hover:bg-surface-2
            font-medium text-sm px-4 py-2 transition-colors
-           focus:outline-none focus:ring-2 focus:ring-brand/30
+           focus:outline-none focus-visible:ring-2 focus-visible:ring-focus/50
            disabled:opacity-60 disabled:pointer-events-none;
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg
-           border border-lamp-alert/30 text-lamp-alert
-           hover:bg-lamp-alert/10 font-medium text-sm px-4 py-2 transition-colors
-           focus:outline-none focus:ring-2 focus:ring-lamp-alert/30
+    @apply inline-flex items-center justify-center gap-2 rounded-md
+           border border-danger/40 text-danger bg-surface
+           hover:bg-danger/10 font-medium text-sm px-4 py-2 transition-colors
+           focus:outline-none focus-visible:ring-2 focus-visible:ring-danger/40
            disabled:opacity-60 disabled:pointer-events-none;
   }
 
-  /* Unified field input */
+  /* Field input */
   .field-input {
-    @apply w-full rounded-lg border border-gray-300 dark:border-panel-border
-           bg-gray-50 dark:bg-panel-raised
-           px-3 py-2 text-sm text-gray-900 dark:text-ink
-           placeholder:text-gray-400 dark:placeholder:text-ink-faint
-           focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand/60
+    @apply w-full rounded-md border border-border-strong bg-surface
+           px-3 py-2 text-sm text-ink
+           placeholder:text-ink-faint
+           focus:outline-none focus:ring-2 focus:ring-focus/30 focus:border-primary
            transition-colors;
   }
 
-  /* Unified table header cell */
+  /* Toolbar controls (search / select / chips) — one height: 2rem. */
+  .input-sm {
+    @apply h-8 min-w-0 rounded-md border border-border-strong bg-surface px-2.5 text-[0.8125rem] text-ink
+           placeholder:text-ink-faint
+           focus:outline-none focus:ring-2 focus:ring-focus/30 focus:border-primary
+           transition-colors;
+  }
+
+  /* Segmented filter chip (quick filters). Pair with aria-pressed. */
+  .chip {
+    @apply inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-xs font-medium whitespace-nowrap
+           text-ink-dim border border-transparent hover:bg-surface-2 hover:text-ink
+           transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-focus/50;
+  }
+  .chip[aria-pressed="true"] {
+    @apply bg-primary/10 text-primary border-primary/25 font-semibold;
+  }
+
+  /* Small count pill (section headers, tabs). */
+  .count-pill {
+    @apply inline-flex items-center justify-center min-w-[1.375rem] h-5 px-1.5 rounded-full
+           text-[0.6875rem] font-semibold tabular-nums bg-surface-2 text-ink-dim;
+  }
+
+  /* Table header cell — one header style for every data table. Sentence /
+     title case (no uppercase tracking) for calmer, more readable headers. */
   .th {
-    @apply px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wider
-           text-gray-400 dark:text-ink-faint bg-gray-50 dark:bg-panel-raised;
+    @apply px-4 py-2 text-left text-xs font-semibold normal-case tracking-normal text-ink-dim bg-surface-2 whitespace-nowrap;
   }
 
   /* Status badge base */
   .status-badge {
-    @apply inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full
-           text-[11px] font-semibold;
+    @apply inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full
+           text-[0.6875rem] font-semibold;
   }
+
+  /* ── KPI grid ─────────────────────────────────────────────────────────
+     Intrinsic, zoom-safe reflow: as many ≥--kpi-min columns as fit, cards
+     share the remaining width, and `min(100%, …)` lets a single card shrink
+     to the container on very narrow widths instead of overflowing. Browser
+     zoom just narrows the CSS viewport, so this reflows naturally — no zoom
+     detection or breakpoint juggling. Set --kpi-min per grid if needed. */
+  .kpi-grid {
+    display: grid;
+    gap: 0.625rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--kpi-min, 9.5rem)), 1fr));
+    grid-auto-rows: 1fr;           /* equal card heights within the grid */
+  }
+
+  /* ── Shared table system ─────────────────────────────────────────────
+     `.th` above is the header cell; these add body cells, rows and density. */
+  .data-table        { @apply w-full text-[0.8125rem]; }
+  .td                { @apply px-4 py-2 align-middle text-ink; }
+  .td-secondary      { @apply px-4 py-2 align-middle text-ink-dim; }
+  .td-num            { @apply px-4 py-2 align-middle text-right tabular-nums text-ink; }
+  .tr-row            { @apply border-b border-border/70 last:border-0
+                              hover:bg-surface-2/60 transition-colors; }
+  /* Compact density modifier — apply on the <table> to tighten row height. */
+  .data-table.is-compact .td,
+  .data-table.is-compact .td-secondary,
+  .data-table.is-compact .td-num,
+  .data-table.is-compact .th { @apply py-1.5; }
+
+  /* ── Typography scale (rem — scales with browser zoom AND the user's
+     default font-size setting) ───────────────────────────────────────────
+     1.25 page · 0.875 section · 0.875/0.8125 body · 0.75 label/table head ·
+     0.6875 smallest helper (11px floor — nothing smaller) · 1.5 metric     */
+  .text-page-title    { @apply font-sans text-xl font-semibold leading-tight tracking-[-0.01em] text-ink; }
+  .text-section-title { @apply font-sans text-sm font-semibold leading-snug text-ink; }
+  /* Canonical KPI / metric value — the number is the hero. Inter with tabular
+     figures (digits align and don't jitter as live values tick). A fixed rem
+     size (not vw) so zooming in makes it larger, never smaller. */
+  .text-metric        {
+    @apply font-sans font-semibold leading-tight tabular-nums text-ink;
+    font-size: 1.5rem;
+    letter-spacing: -0.02em;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .text-table-head    { @apply font-sans text-xs font-semibold text-ink-dim; }
+  .text-body          { @apply font-sans text-sm font-normal text-ink; }
+  .text-secondary-sm  { @apply font-sans text-[0.8125rem] text-ink-dim; }
+  .text-label         { @apply font-sans text-xs font-medium text-ink-dim; }
+  .text-status        { @apply font-sans text-xs font-semibold; }
 }
 
-/* ── Page background ─────────────────────────────────────────────────────────── */
-body {
-  background-color: #F0F4F8;
+/* ═══ KPI groups (container-query layout) ═══════════════════════════════
+   A KPI group sizes its columns from ITS OWN width, not the viewport, so it
+   reflows correctly whatever the sidebar, window size or browser zoom.
+   Balanced steps (no lonely orphan card): 5-card group → 5 / 3+2 / 2+2+1,
+   3-card group → 3 / 2+1. Rows share one height so cards stay aligned.     */
+.kpi-group {
+  container-type: inline-size;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
-.dark body {
-  background-color: #060B17;
+.kpi-cols {
+  flex: 1;
+  display: grid;
+  gap: 0.625rem;
+  grid-auto-rows: 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container (min-width: 23rem) {
+  .kpi-cols[data-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-cols[data-cols="5"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (min-width: 39rem) {
+  .kpi-cols[data-cols="5"] { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 
-/* Make dark-mode body work via html.dark class */
-html.dark body {
-  background-color: #060B17;
-  background-image:
-    radial-gradient(circle at 0% 0%, rgba(37, 99, 235, 0.04), transparent 35%),
-    radial-gradient(circle at 100% 0%, rgba(76, 142, 245, 0.04), transparent 35%);
-}
-
-/* ── Text selection ──────────────────────────────────────────────────────────── */
+/* ═══ Text selection ═════════════════════════════════════════════════════ */
 ::selection {
-  background: rgba(37, 99, 235, 0.25);
+  background: rgb(var(--primary) / 0.22);
 }
 
-/* ── Tabular numerals ────────────────────────────────────────────────────────── */
+/* ═══ Keyboard focus ═════════════════════════════════════════════════════
+   Visible focus for any interactive element that doesn't style its own. */
+:where(a, button, select, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid rgb(var(--focus) / 0.6);
+  outline-offset: 1px;
+}
+
+/* ═══ Tabular numerals ═══════════════════════════════════════════════════ */
 .tnum {
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Scrollbars ──────────────────────────────────────────────────────────────── */
+/* ═══ Scrollbars ═════════════════════════════════════════════════════════ */
+/* Thin, arrow-less, unobtrusive scrollbars everywhere (enterprise look). */
+html {
+  scrollbar-width: thin;                                    /* Firefox */
+  scrollbar-color: rgb(var(--border-strong)) transparent;   /* Firefox: thumb / track */
+}
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #CBD5E1;
+  background: rgb(var(--border-strong));
   border-radius: 8px;
 }
-html.dark ::-webkit-scrollbar-thumb {
-  background: #1C2A42;
-}
 ::-webkit-scrollbar-thumb:hover {
-  background: #94A3B8;
+  background: rgb(var(--text-disabled));
 }
-html.dark ::-webkit-scrollbar-thumb:hover {
-  background: #2A3A56;
+/* Remove the up/down stepper arrow buttons (Chromium shows them by default on
+   some platforms), which read as a dated classic scrollbar in the sidebar. */
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
-/* ── Animations ──────────────────────────────────────────────────────────────── */
+/* ═══ Animations ═════════════════════════════════════════════════════════ */
 @keyframes pulse-soft {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
@@ -150,7 +351,21 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   animation: slide-in-up 0.2s ease-out;
 }
 
-/* ── Skeleton loader ─────────────────────────────────────────────────────────── */
-.skeleton {
-  @apply animate-pulse rounded-lg bg-gray-200 dark:bg-panel-raised;
+/* ═══ Reduced motion ═════════════════════════════════════════════════════
+   Respect the OS preference: no pulsing/ringing/sliding. State is still
+   conveyed by colour + label, never by motion alone. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse, .animate-pulse-soft, .animate-ring-pulse, .animate-slide-in-up {
+    animation: none !important;
+  }
+  * { transition-duration: 0.01ms !important; }
 }
+
+/* ═══ Skeleton loader ════════════════════════════════════════════════════ */
+.skeleton {
+  @apply animate-pulse rounded-lg bg-surface-2;
+}
+
+/* font-mono — single typeface: numeric cells keep column alignment through
+   tabular figures rather than a separate monospace font. */
+.font-mono { font-variant-numeric: tabular-nums; letter-spacing: -0.005em; }

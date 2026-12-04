@@ -2,6 +2,9 @@ import { query } from '../db/pool.js';
 import { config } from '../config/index.js';
 import { isConnected } from '../services/eslService.js';
 import { businessTodayRange, businessToday } from '../utils/timezone.js';
+import { answered, abandoned, agentMissedExists, slaPct } from '../services/metricsSql.js';
+import { getStateDurations, getCallMetrics } from '../services/agentReportService.js';
+import { phoneStatusOf } from '../services/phonePresenceService.js';
 
 // GET /api/stats/business-date — the server-authoritative business calendar date
 // and configured business timezone, so the frontend seeds date pickers from the
@@ -41,15 +44,7 @@ export async function getDashboardStats(req, res) {
     ),
 
     query(
-      `SELECT COALESCE(
-         100.0
-         * COUNT(*) FILTER (WHERE c.wait_seconds <= q.max_wait_time AND c.disposition = 'answered')
-         / NULLIF(
-             COUNT(*) FILTER (WHERE c.disposition = 'answered') +
-             COUNT(*) FILTER (WHERE c.abandoned = true),
-             0),
-         0
-       )::INT AS sla_pct
+      `SELECT ${slaPct({ thr: 'q.sla_seconds' })} AS sla_pct
        FROM calls c
        JOIN queues q ON q.name = c.queue_name
        WHERE c.start_time >= $1 AND c.start_time < $2`,
@@ -64,18 +59,18 @@ export async function getDashboardStats(req, res) {
          q.name         AS queue_name,
          q.display_name,
          COUNT(*) FILTER (WHERE c.start_time >= $1 AND c.start_time < $2)::INT                           AS offered_today,
-         COUNT(*) FILTER (WHERE c.start_time >= $1 AND c.start_time < $2 AND c.disposition = 'answered')::INT AS answered_today,
+         COUNT(*) FILTER (WHERE c.start_time >= $1 AND c.start_time < $2 AND ${answered('c')})::INT AS answered_today,
          -- abandoned_queue = abandoned AND NOT agent-missed. Complement of
          -- abandoned_agent over abandoned, so queue+agent === direct abandoned.
          -- Keyed on missed=true (NOT bare EXISTS agent_history) so a stale
          -- offering row (missed=false) never makes the call vanish from both.
          COUNT(*) FILTER (
-           WHERE c.start_time >= $1 AND c.start_time < $2 AND c.abandoned = true
-             AND NOT EXISTS (SELECT 1 FROM agent_history ah WHERE ah.call_uuid = c.call_uuid AND ah.missed = true)
+           WHERE c.start_time >= $1 AND c.start_time < $2 AND ${abandoned('c')}
+             AND NOT ${agentMissedExists('c', 'ah')}
          )::INT AS abandoned_queue_today,
          COUNT(*) FILTER (
-           WHERE c.start_time >= $1 AND c.start_time < $2 AND c.abandoned = true
-             AND EXISTS (SELECT 1 FROM agent_history ah WHERE ah.call_uuid = c.call_uuid AND ah.missed = true)
+           WHERE c.start_time >= $1 AND c.start_time < $2 AND ${abandoned('c')}
+             AND ${agentMissedExists('c', 'ah')}
          )::INT AS abandoned_agent_today
        FROM queues q
        LEFT JOIN calls c ON c.queue_name = q.name
@@ -89,12 +84,18 @@ export async function getDashboardStats(req, res) {
   const agentStatusMap = { Available: 0, 'On Break': 0, 'Logged Out': 0 };
   agentCounts.rows.forEach(r => (agentStatusMap[r.status] = r.count));
 
+  // Service level: one decimal, null (shown as "—") when there are no answered/abandoned calls.
+  const slaRaw = sla.rows[0]?.sla_pct;
+  const slaNum = slaRaw == null ? null : Number(slaRaw);
   res.json({
     eslConnected:     isConnected(),
     agents:           agentStatusMap,
     callsToday:       callsToday.rows[0],
     queueSnapshot:    queueSnapshot.rows,
-    slaPct:           sla.rows[0]?.sla_pct ?? 0,
+    slaPct:           slaNum,
+    // Phase 3B-A additive: snake_case name alias of slaPct — identical value,
+    // no SLA formula/threshold/join/cast change.
+    sla_pct:          slaNum,
     queueDistribution: queueDist.rows,
   });
 }
@@ -117,6 +118,7 @@ export async function getQueueStats(req, res) {
       q.display_name,
       q.strategy,
       q.max_wait_time,
+      q.sla_seconds,
 
       -- ── Call metrics (LATERAL, no agent_tiers join → no fan-out) ───────────
       cs.waiting,
@@ -150,7 +152,7 @@ export async function getQueueStats(req, res) {
         COUNT(*) FILTER (
           WHERE c.end_time IS NULL
             AND c.agent_id IS NOT NULL
-            AND c.disposition = 'answered'
+            AND ${answered('c')}
             AND c.start_time > now() - interval '6 hours'
         )::INT AS active,
 
@@ -159,11 +161,11 @@ export async function getQueueStats(req, res) {
           AS offered_today,
 
         COUNT(*) FILTER (
-          WHERE (c.start_time >= $1 AND c.start_time < $2) AND c.disposition = 'answered'
+          WHERE (c.start_time >= $1 AND c.start_time < $2) AND ${answered('c')}
         )::INT AS answered_today,
 
         COUNT(*) FILTER (
-          WHERE (c.start_time >= $1 AND c.start_time < $2) AND c.abandoned = true
+          WHERE (c.start_time >= $1 AND c.start_time < $2) AND ${abandoned('c')}
         )::INT AS abandoned_today,
 
         -- abandoned in queue = abandoned AND NOT agent-missed (complement of
@@ -172,41 +174,24 @@ export async function getQueueStats(req, res) {
         -- counted here rather than disappearing from both buckets.
         COUNT(*) FILTER (
           WHERE (c.start_time >= $1 AND c.start_time < $2)
-            AND c.abandoned = true
-            AND NOT EXISTS (
-              SELECT 1 FROM agent_history ah WHERE ah.call_uuid = c.call_uuid AND ah.missed = true
-            )
+            AND ${abandoned('c')}
+            AND NOT ${agentMissedExists('c', 'ah')}
         )::INT AS abandoned_queue_today,
 
         -- abandoned after agent was offered but didn't answer
         COUNT(*) FILTER (
           WHERE (c.start_time >= $1 AND c.start_time < $2)
-            AND c.abandoned = true
-            AND EXISTS (
-              SELECT 1 FROM agent_history ah
-              WHERE ah.call_uuid = c.call_uuid AND ah.missed = true
-            )
+            AND ${abandoned('c')}
+            AND ${agentMissedExists('c', 'ah')}
         )::INT AS abandoned_agent_today,
 
         COALESCE(AVG(c.wait_seconds) FILTER (
-          WHERE (c.start_time >= $1 AND c.start_time < $2) AND c.disposition = 'answered'
+          WHERE (c.start_time >= $1 AND c.start_time < $2) AND ${answered('c')}
             AND c.wait_seconds >= 0
         ), 0)::INT AS avg_wait_today,
 
-        -- SLA %: answered-within-threshold / (answered + abandoned)
-        COALESCE(
-          100.0
-          * COUNT(*) FILTER (
-              WHERE (c.start_time >= $1 AND c.start_time < $2)
-                AND c.disposition = 'answered'
-                AND c.wait_seconds <= q.max_wait_time
-            )
-          / NULLIF(
-              COUNT(*) FILTER (WHERE (c.start_time >= $1 AND c.start_time < $2) AND c.disposition = 'answered') +
-              COUNT(*) FILTER (WHERE (c.start_time >= $1 AND c.start_time < $2) AND c.abandoned = true),
-              0),
-          0
-        )::NUMERIC(5,1) AS sla_pct_today,
+        -- Service level % (one definition: services/metricsSql.js slaPct)
+        ${slaPct({ thr: 'q.sla_seconds', where: 'c.start_time >= $1 AND c.start_time < $2' })} AS sla_pct_today,
 
         -- longest current wait (seconds)
         COALESCE(MAX(
@@ -278,6 +263,10 @@ export async function getLiveAgents(_req, res) {
       a.break_code,
       bc.name                    AS break_name,
       a.break_started_at,
+      -- inputs of the browser-phone status only (not sent to the client)
+      a.agent_type               AS _agent_type,
+      a.webrtc_enabled           AS _webrtc_enabled,
+      a.contact                  AS _contact,
       ase.started_at             AS status_since,
       sl.changed_at              AS state_since,
       sess.login_at,
@@ -293,6 +282,7 @@ export async function getLiveAgents(_req, res) {
       CASE WHEN oc.call_uuid IS NULL THEN NULL ELSE json_build_object(
         'call_uuid',         oc.call_uuid,
         'ani',               oc.ani,
+        'caller_name',       oc.cid_name,
         'dnis',              oc.dnis,
         'queue_name',        oc.queue_name,
         'agent_answer_time', oc.agent_answer_time,
@@ -310,10 +300,22 @@ export async function getLiveAgents(_req, res) {
       LIMIT 1
     ) ase ON true
 
-    -- Last transition INTO the agent's CURRENT fine state (true idle/state anchor).
+    -- Last transition INTO the agent's CURRENT fine state (true idle/state anchor),
+    -- SESSION-SCOPED: only consider state-log rows from the agent's current open
+    -- login session (changed_at >= that session's login_at). agent_state_log is
+    -- append-only and not session-scoped, so without this clamp a stale row from a
+    -- previous login (e.g. Waiting 3h ago) would win when no fresh FreeSWITCH
+    -- agent-state-change fires after re-login, and the live timer would resume the
+    -- previous session's duration. With no open session (logged out) the clamp is
+    -- 'infinity' → no row matches → state_since = NULL (falls back to status_since).
     LEFT JOIN LATERAL (
       SELECT changed_at FROM agent_state_log
       WHERE agent_id = a.agent_id AND state IS NOT NULL AND state = a.state
+        AND changed_at >= COALESCE(
+          (SELECT login_at FROM agent_sessions
+             WHERE agent_id = a.agent_id AND logout_at IS NULL
+             ORDER BY login_at DESC LIMIT 1),
+          'infinity'::timestamptz)
       ORDER BY changed_at DESC
       LIMIT 1
     ) sl ON true
@@ -328,7 +330,7 @@ export async function getLiveAgents(_req, res) {
 
     -- Current open call for this agent (agent_id is a varchar on calls).
     LEFT JOIN LATERAL (
-      SELECT call_uuid, ani, dnis, queue_name, agent_answer_time, queue_enter_time, start_time
+      SELECT call_uuid, ani, cid_name, dnis, queue_name, agent_answer_time, queue_enter_time, start_time
       FROM calls
       WHERE agent_id = a.agent_id AND end_time IS NULL
       ORDER BY start_time DESC
@@ -352,11 +354,93 @@ export async function getLiveAgents(_req, res) {
     ORDER BY a.full_name ASC
   `);
 
-  const agents = rows.map(r => ({
+  const mode = config.telephony?.mode;
+  const agents = rows.map(({ _agent_type, _webrtc_enabled, _contact, ...r }) => ({
     ...r,
     idle_since: r.operational_state === 'Idle' ? (r.state_since || r.status_since) : null,
+    // Browser-phone status next to the agent status (null for desk-phone agents).
+    phone_status: phoneStatusOf(
+      { agent_id: r.agent_id, agent_type: _agent_type, webrtc_enabled: _webrtc_enabled, contact: _contact, active: true }, mode),
   }));
 
   // server_time lets the client align its local tick to the server clock (UTC).
   res.json({ eslConnected: isConnected(), server_time: new Date().toISOString(), agents });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/stats/calls-trend — today's hourly call volume for the dashboard
+// "Calls by hour" chart, aggregated ACROSS active queues from the calls table.
+//
+// Business-timezone correctness: scoped to the current BUSINESS day via the
+// half-open UTC range [fromUTC,toUTC) from businessTodayRange(); each call's
+// start_time is projected to the business-local wall-clock hour for the label.
+// Returns [] for a day with no calls (frontend renders a zero/empty state).
+// ─────────────────────────────────────────────────────────────────────────────
+export async function getCallsTrend(_req, res) {
+  // DATA-1: counted from the calls table with the SAME rules as the daily totals
+  // (/stats/queues offered/answered/abandoned_today, active queues, start_time in
+  // the business day), so the chart always adds up to "Calls offered". The old
+  // queue_stats_hourly rollup missed calls closed by transfers / the ghost reaper.
+  const { fromUTC, toUTC } = businessTodayRange();
+  const { rows } = await query(
+    `SELECT
+       to_char(date_trunc('hour', c.start_time AT TIME ZONE $3), 'HH24:00') AS hour,
+       date_trunc('hour', c.start_time AT TIME ZONE $3)                     AS local_hour,
+       COUNT(*)::INT                                   AS offered,
+       COUNT(*) FILTER (WHERE ${answered('c')})::INT   AS answered,
+       COUNT(*) FILTER (WHERE ${abandoned('c')})::INT  AS abandoned
+     FROM calls c
+     JOIN queues q ON q.name = c.queue_name AND q.active = true
+     WHERE c.start_time >= $1 AND c.start_time < $2
+     GROUP BY 1, 2
+     ORDER BY 2 ASC`,
+    [fromUTC.toISOString(), toUTC.toISOString(), config.businessTimezone]
+  );
+  res.json(rows.map(r => ({
+    hour:      r.hour,
+    offered:   r.offered,
+    answered:  r.answered,
+    abandoned: r.abandoned,
+  })));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/stats/utilization-today — floor-level agent utilization for the
+// business day. REUSES the canonical occupancy semantics from agentReportService
+// (getStateDurations → Available seconds; getCallMetrics → ring + talk seconds),
+// aggregated across all agents:
+//
+//   utilization_pct = SUM(ring_seconds + talk_seconds) / SUM(available_seconds) × 100
+//
+// This is the SAME non-overlapping formula used per-agent in agentReportService
+// (engaged ⊂ available). ACW and hold are NOT observable in FS-CC and are NOT
+// included — this is talk+ring engagement over Available time, a PERIOD (today)
+// metric, not an instantaneous reading. NULL pct when no Available time exists.
+// ─────────────────────────────────────────────────────────────────────────────
+export async function getUtilizationToday(_req, res) {
+  const { fromUTC, toUTC } = businessTodayRange();
+  const [stateDur, callMet] = await Promise.all([
+    getStateDurations(fromUTC, toUTC),   // all agents (agentId = null)
+    getCallMetrics(fromUTC, toUTC),      // all agents (agentId = null)
+  ]);
+
+  const availableSeconds = stateDur
+    .filter(r => r.status === 'Available')
+    .reduce((s, r) => s + (r.total_seconds || 0), 0);
+  const engagedSeconds = callMet
+    .reduce((s, r) => s + (r.total_ring_seconds || 0) + (r.total_talk_seconds || 0), 0);
+
+  const pct = availableSeconds > 0
+    ? Math.round((engagedSeconds / availableSeconds) * 1000) / 10
+    : null;
+
+  res.json({
+    pct,
+    engaged_seconds:   engagedSeconds,
+    available_seconds: availableSeconds,
+    window:            'today',
+    timezone:          config.businessTimezone,
+    formula:           '(ring_seconds + talk_seconds) / available_seconds × 100',
+    note:              'Period (today) metric. ACW and hold are not observable in FS-CC and are excluded.',
+  });
 }

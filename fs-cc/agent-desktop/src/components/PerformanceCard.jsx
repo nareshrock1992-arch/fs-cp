@@ -57,7 +57,7 @@ export default function PerformanceCard({ perf, loading }) {
         />
         <KpiTile
           label="Avg Talk"
-          value={fmt(perf.avg_talk_seconds)}
+          value={perf.calls_handled > 0 ? fmt(perf.avg_talk_seconds) : '—'}
           Icon={Clock}
           iconColor="text-ink-faint"
         />
@@ -101,7 +101,7 @@ function KpiTile({ label, value, color = 'text-ink', Icon, iconColor = 'text-ink
 
 function Chip({ children, color }) {
   return (
-    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${color}`}>
+    <span className={`text-[0.6875rem] font-semibold px-2 py-0.5 rounded-full border ${color}`}>
       {children}
     </span>
   );
