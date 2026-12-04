@@ -19,6 +19,7 @@ import { phonePresence, availableBlockedReason, showRecoveryPrompt, PHONE } from
 import InteractionWorkspace from './InteractionWorkspace.jsx';
 import CallStrip from './CallStrip.jsx';
 import ColleaguesPanel from '../colleagues/ColleaguesPanel.jsx';
+import CallerHistoryCard from '../callerHistory/CallerHistoryCard.jsx';
 import ShortcutHelp from '../shortcuts/ShortcutHelp.jsx';
 import { shortcutFor, allowedActions } from '../shortcuts/shortcuts.js';
 import { startRingAlert } from '../alerts/ringAlert.js';
@@ -130,6 +131,7 @@ export default function Desk({ phone, data, actions, theme, nav }) {
   const context = (
     <>
       <CustomerPanel interaction={result.interaction} />
+      <CallerHistoryCard interaction={result.interaction} />
       <ColleaguesPanel phone={showConsole ? phone : null} interaction={result.interaction} />
       <QueueSummary queues={queues} />
     </>

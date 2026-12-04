@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { LayoutDashboard, ListOrdered } from 'lucide-react';
 
 vi.mock('../../api/client.js', () => ({
-  api: { callHistory: vi.fn(async () => ({ data: [] })), breakHistory: vi.fn(async () => ({ data: [] })), setStatus: vi.fn(),
+  api: { callHistory: vi.fn(async () => ({ data: [] })), callerHistory: vi.fn(async () => ({ calls_30d: 0, calls: [] })), breakHistory: vi.fn(async () => ({ data: [] })), setStatus: vi.fn(),
          wrapups: vi.fn(async () => ({ calls: [] })), saveWrapup: vi.fn(), readyNow: vi.fn() },
 }));
 

@@ -12,6 +12,7 @@ const apiMock = vi.hoisted(() => ({
   callHistory: async () => ({ data: [] }), breakHistory: async () => ({ data: [] }),
   wrapups: async () => ({ calls: [] }), saveWrapup: () => {}, readyNow: () => {},
   colleagues: async () => ({ colleagues: [] }),
+  callerHistory: async () => ({ calls_30d: 0, calls: [] }),
   setStatus: null,
 }));
 vi.mock('../../api/client.js', () => ({ api: apiMock }));
