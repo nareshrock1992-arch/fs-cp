@@ -31,6 +31,22 @@ fs_var() {
   return 0
 }
 
+# Folder the SIP profile reads wss.pem from: its tls-cert-dir param (literal path or
+# $${variable}, comments ignored); empty or missing = FreeSWITCH's certs_dir.
+# $1 = path of the profile XML (e.g. <conf>/sip_profiles/internal.xml). Prints a path or nothing.
+fs_wss_cert_dir() {
+  local xml="$1" v name
+  if [[ -f "${xml}" ]]; then
+    v="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /<param\s+name="tls-cert-dir"\s+value="([^"]*)"/' "${xml}" 2>/dev/null || true)"
+    if [[ "${v}" =~ ^\$\$\{([A-Za-z0-9_]+)\}(.*)$ ]]; then
+      name="${BASH_REMATCH[1]}"; v="$(fs_var "${name}")${BASH_REMATCH[2]}"
+    fi
+    [[ "${v}" == /* ]] && { echo "${v}"; return 0; }
+  fi
+  v="$(fs_var certs_dir)"; [[ "${v}" == /* ]] && echo "${v}"
+  return 0
+}
+
 declare -gA FSD=()
 FSD_HOW=""
 

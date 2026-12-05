@@ -122,15 +122,16 @@ set_v FS_RECORDING_DIR "${FSD[recordings]}"
 set_v FS_STORAGE_DIR "${FSD[storage]}"
 set_v FS_DB_DIR "${FSD[db]}"
 set_v FS_LOG_DIR "${FSD[log]}"
-set_v FS_CERTS_DIR "${FSD[certs]}"
-for k in FS_BASE_DIR FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_DB_DIR FS_LOG_DIR FS_CERTS_DIR; do
+# FS_CERTS_DIR stays empty: prepare-webrtc.sh reads the SIP profile's own certificate folder.
+set_v FS_CERTS_DIR ""
+for k in FS_BASE_DIR FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_DB_DIR FS_LOG_DIR; do
   [[ "${V[$k]}" == /* ]] || die "FreeSWITCH gave no folder for ${k}. Check FreeSWITCH is running: fs_cli -x status"
 done
 set_v FS_DIALPLAN_DIR "${V[FS_CONF_DIR]}/dialplan"
 set_v FS_DIRECTORY_DIR "${V[FS_CONF_DIR]}/directory"
 set_v FS_SIP_PROFILE_DIR "${V[FS_CONF_DIR]}/sip_profiles"
 ok "FreeSWITCH folders found (${FS_LAYOUT}):"
-for k in FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_LOG_DIR FS_CERTS_DIR; do
+for k in FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_LOG_DIR; do
   printf "      %-17s %s\n" "${k}" "${V[$k]}"
 done
 yesno "Are these FreeSWITCH folders right?" "y" || die "Nothing written. Fix FreeSWITCH (or start it) and run this script again."
