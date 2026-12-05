@@ -5,6 +5,7 @@ import * as desk from '../controllers/agentDeskController.js';
 import * as wrapupDesk from '../controllers/agentWrapupController.js';
 import { agentColleagues } from '../controllers/agentColleaguesController.js';
 import { agentCallerHistory } from '../controllers/agentCallerHistoryController.js';
+import * as callbacksDesk from '../controllers/agentCallbacksController.js';
 import { createLoginLimiter } from '../middleware/loginLimiter.js';
 import { config } from '../config/index.js';
 import { modeAllowsWebrtc } from '../utils/telephony.js';
@@ -28,6 +29,13 @@ router.get('/colleagues',  asyncHandler(agentColleagues));
 // Caller history for the number on the agent's call (M8 part 2; read-only, agent JWT)
 router.get('/caller-history', createAgentRateLimiter({ max: 60, windowMs: 60_000, message: 'Too many caller history requests. Try again shortly.' }),
   asyncHandler(agentCallerHistory));
+// Callbacks (M8 part 3a): own + own-queue callbacks only; preview dialling, no auto-dial
+const callbackLimit = createAgentRateLimiter({ max: 60, windowMs: 60_000, message: 'Too many callback requests. Try again shortly.' });
+router.get('/callbacks',              callbackLimit, asyncHandler(callbacksDesk.agentCallbacks));
+router.post('/callbacks',             callbackLimit, asyncHandler(callbacksDesk.agentCreateCallback));
+router.post('/callbacks/:id/claim',   callbackLimit, asyncHandler(callbacksDesk.agentClaimCallback));
+router.post('/callbacks/:id/attempt', callbackLimit, asyncHandler(callbacksDesk.agentRecordAttempt));
+router.post('/callbacks/:id/cancel',  callbackLimit, asyncHandler(callbacksDesk.agentCancelCallback));
 
 // Browser phone (CP3). The route does not exist at all for EXTERNAL_PBX customers.
 if (modeAllowsWebrtc(config.telephony?.mode)) {

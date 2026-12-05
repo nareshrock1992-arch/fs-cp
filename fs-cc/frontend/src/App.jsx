@@ -21,6 +21,7 @@ const ActivityLog = lazy(() => import('./pages/ActivityLog.jsx'));
 const Wallboard = lazy(() => import('./pages/Wallboard.jsx'));
 const BreakHistoryReport = lazy(() => import('./pages/reports/BreakHistoryReport.jsx'));
 const CallHistoryReport = lazy(() => import('./pages/reports/CallHistoryReport.jsx'));
+const Callbacks = lazy(() => import('./pages/Callbacks.jsx'));
 
 function ProtectedRoute({ children }) {
   const { isAuth } = useAuth();
@@ -74,6 +75,14 @@ function ActivityRoute({ children }) {
   return children;
 }
 
+// M8 part 3a: callbacks list — admins and supervisors (same rule as the backend).
+function SupervisorRoute({ children }) {
+  const { user, isAuth } = useAuth();
+  if (!isAuth) return <Navigate to="/login" replace />;
+  if (user?.role !== 'admin' && user?.role !== 'supervisor') return <Navigate to="/" replace />;
+  return children;
+}
+
 export default function App() {
   return (
     <Routes>
@@ -101,6 +110,7 @@ export default function App() {
         <Route path="agents" element={<Agents />} />
         <Route path="queues" element={<Queues />} />
         <Route path="queue-stats" element={<QueueStats />} />
+        <Route path="callbacks" element={<SupervisorRoute><Callbacks /></SupervisorRoute>} />
         <Route
           path="reports"
           element={

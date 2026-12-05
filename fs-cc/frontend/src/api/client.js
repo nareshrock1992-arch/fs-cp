@@ -77,6 +77,9 @@ export const Queues = {
   addTier:    (name, payload) => api.post(`/queues/${encodeURIComponent(name)}/tiers`, payload).then(r => r.data),
   setTier:    (name, agentId, payload) => api.put(`/queues/${encodeURIComponent(name)}/tiers/${agentId}`, payload).then(r => r.data),
   removeTier: (name, agentId) => api.delete(`/queues/${encodeURIComponent(name)}/tiers/${agentId}`),
+  // Callback rules per queue (M8 part 3a)
+  callbackSettings:     (name)           => api.get(`/queues/${encodeURIComponent(name)}/callback-settings`).then(r => r.data),
+  saveCallbackSettings: (name, payload)  => api.put(`/queues/${encodeURIComponent(name)}/callback-settings`, payload).then(r => r.data),
 };
 
 // ---- Live calls ----
@@ -140,4 +143,11 @@ export const DispositionCodes = {
   update:    (id, payload)      => api.put(`/disposition-codes/${id}`, payload).then(r => r.data),
   setStatus: (id, active)       => api.patch(`/disposition-codes/${id}/status`, { active }).then(r => r.data),
   setQueue:  (queueId, codeIds) => api.put(`/disposition-codes/queues/${queueId}`, { code_ids: codeIds }).then(r => r.data),
+};
+
+// ---- Callbacks (M8 part 3a; supervisors and admins) ----
+export const Callbacks = {
+  list:    (params = {}) => api.get('/callbacks', { params }).then(r => r.data),
+  cancel:  (id)          => api.post(`/callbacks/${encodeURIComponent(id)}/cancel`).then(r => r.data),
+  release: (id)          => api.post(`/callbacks/${encodeURIComponent(id)}/release`).then(r => r.data),
 };

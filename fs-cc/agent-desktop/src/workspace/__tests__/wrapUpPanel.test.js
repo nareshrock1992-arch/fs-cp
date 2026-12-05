@@ -54,6 +54,25 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); });
 
 describe('wrap-up panel', () => {
+  it('M8 callbacks: picking "Callback needed" or the link asks to schedule a callback for this caller', async () => {
+    api.wrapups.mockResolvedValue({ calls: [call()] });
+    const onScheduleCallback = vi.fn();
+    await callEnds({ onScheduleCallback });
+    await act(async () => { setSelect(q('#wrapup-outcome'), 'RESOLVED'); });
+    expect(onScheduleCallback).not.toHaveBeenCalled();
+    await act(async () => { setSelect(q('#wrapup-outcome'), 'CALLBACK'); });
+    const prefill = { number: '0501234567', name: 'Customer A', queue: 'support@default', origin_call_uuid: 'c-1' };
+    expect(onScheduleCallback).toHaveBeenLastCalledWith(prefill);
+    await act(async () => { button('Schedule a callback for this caller').click(); });
+    expect(onScheduleCallback).toHaveBeenCalledTimes(2);
+  });
+
+  it('M8 callbacks: no schedule link without the hook (older layouts)', async () => {
+    api.wrapups.mockResolvedValue({ calls: [call()] });
+    await callEnds();
+    expect(button('Schedule a callback for this caller')).toBeUndefined();
+  });
+
   it('is hidden during a call', async () => {
     api.wrapups.mockResolvedValue({ calls: [call()] });
     await renderPanel({ agentState: 'In a queue call' });

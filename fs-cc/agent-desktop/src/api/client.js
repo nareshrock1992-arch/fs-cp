@@ -70,6 +70,12 @@ export const api = {
   colleagues:  ()              => request('GET',  '/agent-desk/colleagues'),
   // Caller history (M8 part 2): { calls_30d, calls: [{ started_at, queue, agent, talk_seconds, answered, outcome, notes }] }
   callerHistory: (number)      => request('GET',  `/agent-desk/caller-history${qs({ number })}`),
+  // Callbacks (M8 part 3a)
+  callbacks:       ()                 => request('GET',  '/agent-desk/callbacks'),
+  createCallback:  (body)             => request('POST', '/agent-desk/callbacks', body),
+  claimCallback:   (id)               => request('POST', `/agent-desk/callbacks/${encodeURIComponent(id)}/claim`, {}),
+  callbackAttempt: (id, result, note) => request('POST', `/agent-desk/callbacks/${encodeURIComponent(id)}/attempt`, { result, note: note || undefined }),
+  cancelCallback:  (id)               => request('POST', `/agent-desk/callbacks/${encodeURIComponent(id)}/cancel`, {}),
   // Browser phone (CP3): single-use SIP relay ticket. Never stored anywhere.
   webrtcTicket: (kind = 'connect') => request('POST', '/agent-desk/webrtc/ticket', { kind }),
 
