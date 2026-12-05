@@ -10,6 +10,7 @@ import Panel, { LiveIndicator } from '../components/Panel.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import StatusBadge from '../components/StatusBadge.jsx';
 import PhoneStatus from '../components/PhoneStatus.jsx';
+import MonitorBar from './liveops/MonitorBar.jsx';
 import { applyPhoneEvent } from '../lib/phoneStatus.js';
 import { HealthStrip, QueuePerformance, AlertsPanel, CallsByHour, AgentOverview } from './liveops/Panels.jsx';
 import { buildQueueRows, buildAlerts, agentStateCounts, overallServiceLevel, overallAvgWait, sumToday } from './liveops/model.js';
@@ -190,7 +191,8 @@ const AGENT_SORTS = [
   ['ext', 'Extension'], ['calldur', 'Current call duration'],
 ];
 
-function AgentsTable({ rows, allEmpty, canChangeState, onSetStatus, sort, onSort, canHangup, onHangup }) {
+function AgentsTable({ rows, allEmpty, canChangeState, onSetStatus, sort, onSort, canHangup, onHangup,
+  canMonitor, onListen, monitorCallUuid, monitorBusy }) {
   const cols = ['Agent', 'State', 'In State', 'Queue(s)', 'Current Call', 'Call Dur', canChangeState ? 'Action' : ''].filter(Boolean);
   return (
     <Panel title="Agent Floor Status" count={rows.length} noPad
@@ -241,6 +243,14 @@ function AgentsTable({ rows, allEmpty, canChangeState, onSetStatus, sort, onSort
                             {cc.caller_name ? `${cc.caller_name} (${cc.ani || '—'})` : (cc.ani || 'unknown')}
                           </div>
                           {cc.queue_name && <div className="text-xs text-ink-faint break-words">→ {qn(cc.queue_name)}</div>}
+                          {canMonitor && cc.call_uuid && (monitorCallUuid === cc.call_uuid ? (
+                            <span className="mt-1 mr-3 inline-block text-[0.6875rem] font-medium text-brand">Monitoring…</span>
+                          ) : (
+                            <button type="button" onClick={() => onListen(r, cc)} disabled={!!monitorCallUuid || monitorBusy}
+                              className="mt-1 mr-3 rounded-sm text-[0.6875rem] font-medium text-brand hover:underline disabled:opacity-40 disabled:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/50"
+                              title={monitorCallUuid ? 'Stop the call you are monitoring first' : 'Ring your phone and listen to this call'}
+                              aria-label={`Listen to the call of ${r.full_name || r.agent_id}`}>Listen</button>
+                          ))}
                           {canHangup && cc.call_uuid && (
                             <button type="button" onClick={() => onHangup(r, cc)}
                               className="mt-1 text-[0.6875rem] font-medium text-status-error hover:underline"
@@ -668,6 +678,42 @@ Use this only when the call is stuck. Everyone on the call is disconnected.`)) r
     finally { scheduleRefresh(); }
   }, [scheduleRefresh]);
 
+  // M3: supervisor monitoring (listen / whisper / barge). Same roles as force hang-up.
+  const canMonitor = canHangup;
+  const [monitor, setMonitor] = useState(null);       // { callUuid, agentId, extension, mode }
+  const [monitorBusy, setMonitorBusy] = useState(false);
+  const refreshMonitor = useCallback(() => Calls.monitorCurrent()
+    .then(d => setMonitor(d?.session ?? null))
+    .catch(err => console.warn('[monitor] could not read the current monitoring session:', err.message)), []);
+  useEffect(() => { if (canMonitor) refreshMonitor(); }, [canMonitor, refreshMonitor]);
+  // While the monitored call is not on any agent (ended, or the floor list has not loaded yet),
+  // re-ask the server on every floor refresh: the supervisor's phone leg may be gone.
+  const monitoredCallGone = !!monitor && !agents.some(a => a.current_call?.call_uuid === monitor.callUuid);
+  useEffect(() => {
+    if (monitoredCallGone) refreshMonitor();
+  }, [monitoredCallGone, agents, refreshMonitor]);
+  const monitorAction = useCallback(async (label, fn) => {
+    setMonitorBusy(true);
+    try { return await fn(); }
+    catch (err) { setError(`${label}: ${err.response?.data?.error || err.message}`); return undefined; }
+    finally { setMonitorBusy(false); }
+  }, []);
+  const startListen = useCallback((agent, cc) => monitorAction('Could not start listening', async () => {
+    const d = await Calls.monitorStart(cc.call_uuid);
+    setMonitor(d.session);
+  }), [monitorAction]);
+  const changeMonitorMode = useCallback((mode) => monitorAction('Could not switch mode', async () => {
+    const d = await Calls.monitorMode(monitor.callUuid, mode);
+    setMonitor(d.session);
+  }), [monitorAction, monitor]);
+  const stopListen = useCallback(() => monitorAction('Could not stop listening', async () => {
+    try { await Calls.monitorStop(monitor.callUuid); }
+    catch (err) { if (err.response?.status !== 404) throw err; }
+    setMonitor(null);
+  }), [monitorAction, monitor]);
+  const monitorAgentName = monitor
+    ? (agents.find(a => a.agent_id === monitor.agentId)?.full_name || monitor.agentId) : '';
+
   const setStatus = useCallback(async (agentId, status) => {
     try { await AgentsApi.setStatus(agentId, status); }
     catch (err) { setError(`Status change failed: ${err.message}`); }
@@ -748,10 +794,18 @@ Use this only when the call is stuck. Everyone on the call is disconnected.`)) r
       <CallsTable rows={callView} allEmpty={callRows.length === 0}
         sort={callSort} onSort={setCallSort} />
 
+      {/* Monitoring bar (M3) */}
+      {canMonitor && (
+        <MonitorBar session={monitor} agentName={monitorAgentName} busy={monitorBusy}
+          onMode={changeMonitorMode} onStop={stopListen} />
+      )}
+
       {/* Agents */}
       <AgentsTable rows={agentView} allEmpty={agentRows.length === 0}
         canChangeState={canChangeState} onSetStatus={setStatus}
         canHangup={canHangup} onHangup={forceHangup}
+        canMonitor={canMonitor} onListen={startListen}
+        monitorCallUuid={monitor?.callUuid} monitorBusy={monitorBusy}
         sort={agentSort} onSort={setAgentSort} />
 
     </div>

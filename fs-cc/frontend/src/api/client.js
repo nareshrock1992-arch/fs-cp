@@ -46,6 +46,10 @@ export const Users = {
   remove:            (id)                 => api.delete(`/users/${id}`),
   resetPassword:     (id, password)       => api.post(`/users/${id}/reset-password`, { password }).then(r => r.data),
   updatePermissions: (id, permissions)    => api.patch(`/users/${id}/permissions`, { permissions }).then(r => r.data),
+  // M3: the phone FreeSWITCH rings when this user presses Listen (null clears it).
+  // gateway: null = on this system; a gateway name = on another phone system (Avaya, Cisco, …).
+  setMonitorExtension: (id, extension, gateway = null) =>
+    api.put(`/users/${id}/monitor-extension`, { extension, gateway }).then(r => r.data),
 };
 
 // ---- Agents ----
@@ -88,6 +92,11 @@ export const Calls = {
   prequeue: () => api.get('/calls/prequeue').then(r => r.data),
   // Supervisor: end a call stuck in FreeSWITCH (audited server-side).
   forceHangup: (callUuid) => api.post(`/calls/${encodeURIComponent(callUuid)}/force-hangup`).then(r => r.data),
+  // M3: supervisor monitoring (listen / whisper / barge), audited server-side.
+  monitorCurrent: ()               => api.get('/calls/monitor/current').then(r => r.data),
+  monitorStart:   (callUuid)       => api.post(`/calls/${encodeURIComponent(callUuid)}/monitor`).then(r => r.data),
+  monitorMode:    (callUuid, mode) => api.put(`/calls/${encodeURIComponent(callUuid)}/monitor`, { mode }).then(r => r.data),
+  monitorStop:    (callUuid)       => api.delete(`/calls/${encodeURIComponent(callUuid)}/monitor`).then(r => r.data),
 };
 
 // ---- Stats / Reports ----
