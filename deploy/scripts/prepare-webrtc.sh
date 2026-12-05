@@ -8,7 +8,7 @@
 # The relay only trusts FreeSWITCH's certificate if it is signed by the CA in
 # SIP_RELAY_CA_FILE. This script uses ONE certificate for everything (the web
 # certificate in deploy/ssl), as the WebRTC production runbook recommends:
-#   1. FreeSWITCH WSS: <FS_CONF_DIR>/tls/wss.pem = deploy/ssl/privkey.pem + fullchain.pem
+#   1. FreeSWITCH WSS: <FreeSWITCH certs_dir>/wss.pem (FS_CERTS_DIR; on most installs <FS_CONF_DIR>/tls) = deploy/ssl/privkey.pem + fullchain.pem
 #      (the old wss.pem is kept as wss.pem.bak-<date>; dtls-srtp.pem is not touched)
 #   2. Relay trust:    SIP_RELAY_CA_FILE = deploy/ssl/ca.pem if you put your company /
 #      mkcert CA there, otherwise the certificate itself (self-signed certificate)
@@ -66,7 +66,14 @@ fi
 openssl x509 -in "${CERT}" -noout -checkend 2592000 >/dev/null || warn "The certificate expires within 30 days."
 
 # ── 1. FreeSWITCH wss.pem ────────────────────────────────────────────────────
-TLS_DIR="${CONF}/tls"
+# The folder FreeSWITCH really reads certificates from ("certs_dir"): .env (make-env.sh asked
+# FreeSWITCH), else ask FreeSWITCH now, else the old default <FS_CONF_DIR>/tls.
+# shellcheck source=lib/fs-dirs.sh
+source "${SCRIPT_DIR}/lib/fs-dirs.sh"
+TLS_DIR="$(env_get FS_CERTS_DIR)"
+[[ "${TLS_DIR}" == /* ]] || TLS_DIR="$(fs_var certs_dir)"
+[[ "${TLS_DIR}" == /* ]] || { TLS_DIR="${CONF}/tls"; warn "Could not ask FreeSWITCH for its certificate folder; using ${TLS_DIR}. Check: fs_cli -x 'global_getvar certs_dir'"; }
+ok "FreeSWITCH certificate folder: ${TLS_DIR}"
 if [[ ! -d "${TLS_DIR}" ]]; then
   # New folder: give it FreeSWITCH's group (from FS_CONF_DIR) so a non-root FreeSWITCH can read wss.pem.
   install -d -m 750 "${TLS_DIR}"; chgrp "$(stat -c %g "${CONF}")" "${TLS_DIR}"

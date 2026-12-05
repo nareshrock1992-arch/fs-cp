@@ -84,7 +84,7 @@ services:
       ENRS_DB_USER: ${ENRS_DB_USER}
       ENRS_DB_PASSWORD: ${ENRS_DB_PASSWORD}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_ADMIN_USER}"]  # TCP: the first-time init server listens on the socket only (KF-24)
       interval: 10s
       timeout: 5s
       retries: 5
@@ -209,6 +209,12 @@ services:
       # which is already mounted read-write at the same path). scripts/prepare-webrtc.sh
       # writes it. Empty = the system CA list (only for a publicly signed certificate).
       SIP_RELAY_CA_FILE: ${SIP_RELAY_CA_FILE:-}
+
+      # Business hours (M4b): the backend writes one small hours file per scheduled queue;
+      # FreeSWITCH's cc_hours.lua reads <storage_dir>/cc-hours by itself. FS_STORAGE_DIR is
+      # already mounted read-write above, so no extra mount. scripts/grant-container-access.sh
+      # creates the folder. Missing folder = admin page shows amber, calls go to the queue as before.
+      CC_HOURS_DIR: ${CC_HOURS_DIR:-${FS_STORAGE_DIR}/cc-hours}
 
       # First-boot admin bootstrap (used only if no admin user exists in the CC DB).
       # Leave unset after first deploy — the entrypoint exits immediately if one exists.

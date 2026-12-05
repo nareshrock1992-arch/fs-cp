@@ -5,6 +5,7 @@
 #
 # The cc-backend and enrs-backend containers run as user id 1000. They write:
 #   cc-backend    <FS_CONF_DIR>/autoload_configs/callcenter.conf.xml   (queues)
+#   cc-backend    <FS_STORAGE_DIR>/cc-hours/                            (business-hours files)
 #   enrs-backend  <FS_SCRIPT_DIR>/ivr_executor.lua                      (IVR engine)
 #                 <FS_DIALPLAN_DIR>[/default]/enrs_ivr.xml             (IVR numbers)
 #                 <FS_SOUND_DIR>/enrs/                                  (audio library)
@@ -69,6 +70,13 @@ fi
 DIRS=("${CONF}/autoload_configs" "${DIALPLAN}" "${SCRIPTS}" "${SOUNDS}/enrs")
 [[ -d "${DIALPLAN}/default" ]] && DIRS+=("${DIALPLAN}/default")
 for sub in tts ivr ens ers manual conf; do DIRS+=("${RECS}/${sub}"); done
+# Business hours (M4b): cc-backend writes the hours files, FreeSWITCH's cc_hours.lua reads them.
+STORAGE="$(env_get FS_STORAGE_DIR)"
+HOURS="$(env_get CC_HOURS_DIR)"; [[ -n "${HOURS}" ]] || HOURS="${STORAGE:+${STORAGE}/cc-hours}"
+if [[ -n "${HOURS}" ]]; then
+  [[ -d "${STORAGE}" || -d "$(dirname "${HOURS}")" ]] && DIRS+=("${HOURS}") \
+    || warn "FS_STORAGE_DIR '${STORAGE}' does not exist — business-hours folder skipped (calls are not affected)."
+fi
 
 # Files the containers replace if they already exist.
 FILES=("${CONF}/autoload_configs/callcenter.conf.xml" "${SCRIPTS}/ivr_executor.lua"
