@@ -8,7 +8,7 @@ import Modal  from '../components/Modal.jsx';
 import { FormField, inputClass, buttonPrimary, buttonSecondary, buttonDanger } from '../components/form.jsx';
 
 const EMPTY_CREATE = { username: '', password: '', role: 'supervisor' };
-const EMPTY_EDIT   = { username: '', role: 'supervisor' };
+const EMPTY_EDIT   = { username: '', role: 'supervisor', monitor_extension: '', monitor_where: 'local', monitor_gateway: '' };
 const ALL_PERMISSIONS = [
   {
     key:         'view_reports',
@@ -116,7 +116,8 @@ export default function UserManagement() {
   // ── Action helpers ────────────────────────────────────────────────────────
   function openEdit(user) {
     setSelected(user);
-    setEditForm({ username: user.username, role: user.role });
+    setEditForm({ username: user.username, role: user.role, monitor_extension: user.monitor_extension ?? '',
+      monitor_where: user.monitor_gateway ? 'gateway' : 'local', monitor_gateway: user.monitor_gateway ?? '' });
     setFormErr('');
     setEditOpen(true);
   }
@@ -183,9 +184,21 @@ export default function UserManagement() {
     e.preventDefault();
     setFormErr('');
     if (!editForm.username.trim()) return setFormErr('Username is required');
+    const ext = editForm.monitor_extension.trim();
+    const viaGateway = Boolean(ext) && editForm.monitor_where === 'gateway';
+    const gw = viaGateway ? editForm.monitor_gateway.trim() : '';
+    if (ext && !viaGateway && !/^[0-9]{2,15}$/.test(ext)) return setFormErr('Phone for listening must be an extension of 2–15 digits');
+    if (viaGateway && !/^[A-Za-z0-9_.-]{1,64}$/.test(gw)) return setFormErr('Enter the gateway name (letters, digits, dot, dash or underscore)');
+    if (viaGateway && !/^\+?[0-9]{2,15}$/.test(ext)) return setFormErr('Number on the other phone system must be 2–15 digits (a leading + is allowed)');
     setSaving(true);
     try {
-      await UsersApi.update(selected.id, editForm);
+      // Only send what changed, so the Activity Log shows only real changes.
+      if (editForm.username.trim().toLowerCase() !== selected.username || editForm.role !== selected.role) {
+        await UsersApi.update(selected.id, { username: editForm.username, role: editForm.role });
+      }
+      if (ext !== (selected.monitor_extension ?? '') || gw !== (ext ? selected.monitor_gateway ?? '' : '')) {
+        await UsersApi.setMonitorExtension(selected.id, ext || null, gw || null);
+      }
       setEditOpen(false);
       load();
     } catch (err) {
@@ -310,7 +323,9 @@ export default function UserManagement() {
                           )}
                         </p>
                         <p className="text-[0.6875rem] text-ink-faint font-mono">
-                          #{u.id}
+                          #{u.id}{u.monitor_extension
+                            ? ` · listens on ext ${u.monitor_extension}${u.monitor_gateway ? ` via ${u.monitor_gateway}` : ''}`
+                            : ''}
                         </p>
                       </div>
                     </div>
@@ -456,6 +471,42 @@ export default function UserManagement() {
             <option value="admin">Admin</option>
           </select>
         </FormField>
+        <FormField label="Phone for listening"
+          hint="The phone that rings when this user presses Listen on a live call. Leave empty if they don't monitor calls.">
+          <input
+            type="text"
+            inputMode="tel"
+            placeholder={editForm.monitor_where === 'gateway' ? 'e.g. 5001' : 'e.g. 2001'}
+            className={inputClass}
+            value={editForm.monitor_extension}
+            onChange={e => setEditForm(f => ({ ...f, monitor_extension: e.target.value }))}
+          />
+        </FormField>
+        {editForm.monitor_extension.trim() && (
+          <FormField label="Where is this phone?">
+            <select
+              aria-label="Where is this phone?"
+              className={inputClass}
+              value={editForm.monitor_where}
+              onChange={e => setEditForm(f => ({ ...f, monitor_where: e.target.value }))}
+            >
+              <option value="local">On this system</option>
+              <option value="gateway">On another phone system (Avaya, Cisco…) via a gateway</option>
+            </select>
+          </FormField>
+        )}
+        {editForm.monitor_extension.trim() && editForm.monitor_where === 'gateway' && (
+          <FormField label="Gateway name"
+            hint="The SIP gateway (trunk) to that phone system — the same name you use for gateway agents.">
+            <input
+              type="text"
+              placeholder="e.g. avaya_gw"
+              className={inputClass}
+              value={editForm.monitor_gateway}
+              onChange={e => setEditForm(f => ({ ...f, monitor_gateway: e.target.value }))}
+            />
+          </FormField>
+        )}
       </Modal>
 
       {/* ── Reset password modal ──────────────────────────────────────────── */}

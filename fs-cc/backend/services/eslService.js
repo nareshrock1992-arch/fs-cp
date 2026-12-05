@@ -162,6 +162,16 @@ export function eslApi(command) {
   });
 }
 
+/**
+ * Fire-and-forget background API command (ESL `bgapi`). Use for commands that can
+ * block for a long time (e.g. `originate`, which waits until the far end answers),
+ * so the shared ESL connection is never held up. The result is not awaited.
+ */
+export function eslBgapi(command) {
+  if (!conn || !connected) throw new Error('ESL not connected');
+  conn.bgapi(command);
+}
+
 async function eslApiSafe(command, label = command) {
   const result = await eslApi(command);
   if (result.startsWith('-ERR')) {
