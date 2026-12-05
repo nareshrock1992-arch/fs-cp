@@ -39,7 +39,8 @@ fs_wss_cert_dir() {
   if [[ -f "${xml}" ]]; then
     v="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /<param\s+name="tls-cert-dir"\s+value="([^"]*)"/' "${xml}" 2>/dev/null || true)"
     if [[ "${v}" =~ ^\$\$\{([A-Za-z0-9_]+)\}(.*)$ ]]; then
-      name="${BASH_REMATCH[1]}"; v="$(fs_var "${name}")${BASH_REMATCH[2]}"
+      name="${BASH_REMATCH[1]}"; local rest="${BASH_REMATCH[2]}" val
+      val="$(fs_var "${name}")"; [[ "${val}" == /* ]] && v="${val}${rest}" || v=""
     fi
     [[ "${v}" == /* ]] && { echo "${v}"; return 0; }
   fi
