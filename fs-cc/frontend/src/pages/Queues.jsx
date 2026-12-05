@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Pencil, Trash2, Users2, X, Layers } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth.js';
-import { Queues as QueuesApi, Agents as AgentsApi } from '../api/client.js';
+import { Queues as QueuesApi, Agents as AgentsApi, Schedules } from '../api/client.js';
 import Panel from '../components/Panel.jsx';
 import Modal from '../components/Modal.jsx';
 import StatusLamp from '../components/StatusLamp.jsx';
@@ -10,6 +10,7 @@ import { FormField, inputClass, buttonPrimary, buttonSecondary } from '../compon
 import CallbackSettingsFields, {
   CALLBACK_DEFAULTS, callbackPayload, callbackSettingsError,
 } from '../components/queues/CallbackSettingsFields.jsx';
+import QueueHoursFields, { HOURS_DEFAULTS, hoursPayload, hoursError } from '../components/queues/QueueHoursFields.jsx';
 
 const STRATEGIES = [
   { value: 'longest-idle-agent',          label: 'Longest Idle Agent' },
@@ -46,6 +47,10 @@ export default function Queues() {
   const [cbZone, setCbZone]         = useState(null);
   const [cbLoadError, setCbLoadError] = useState(false);
   const cbFor = useRef(null);
+  // M4a: opening hours for the queue in the form (null while loading / could not be loaded).
+  const [hours, setHours]           = useState(HOURS_DEFAULTS);
+  const [schedules, setSchedules]   = useState([]);
+  const [hoursLoadError, setHoursLoadError] = useState(false);
 
   const [tierQueue, setTierQueue]         = useState(null);
   const [tierAgentToAdd, setTierAgentToAdd] = useState('');
@@ -74,6 +79,8 @@ export default function Queues() {
     setFormError(null);
     cbFor.current = null;
     setCbSettings(CALLBACK_DEFAULTS); setCbZone(null); setCbLoadError(false);
+    setHours(HOURS_DEFAULTS); setHoursLoadError(false);
+    Schedules.list().then(setSchedules).catch(() => setSchedules([]));
     setModalOpen(true);
   }
 
@@ -90,15 +97,23 @@ export default function Queues() {
     QueuesApi.callbackSettings(q.name)
       .then((s) => { if (cbFor.current !== q.name) return; setCbSettings(callbackPayload(s)); setCbZone(s?.effective_timezone || null); })
       .catch(() => { if (cbFor.current !== q.name) return; setCbSettings(null); setCbLoadError(true); });
+    setHours(null); setHoursLoadError(false);
+    Schedules.list().then((l) => { if (cbFor.current === q.name) setSchedules(l); }).catch(() => {});
+    QueuesApi.hours(q.name)
+      .then((h) => { if (cbFor.current === q.name) setHours({ ...HOURS_DEFAULTS, ...h }); })
+      .catch(() => { if (cbFor.current === q.name) { setHours(null); setHoursLoadError(true); } });
   }
 
   async function handleSave(e) {
     e.preventDefault();
     const cbError = cbSettings ? callbackSettingsError(cbSettings) : null;
     if (cbError) { setFormError(cbError); return; }
+    const hError = hours ? hoursError(hours) : null;
+    if (hError) { setFormError(hError); return; }
     setSaving(true);
     setFormError(null);
     let queueSaved = false;
+    let step = 'callback settings';
     try {
       if (editingName) {
         await QueuesApi.update(editingName, form);
@@ -109,11 +124,14 @@ export default function Queues() {
       // Callback rules are saved after the queue (they need the queue to exist).
       // Not sent when they could not be loaded, so nothing is overwritten by accident.
       if (cbSettings) await QueuesApi.saveCallbackSettings(editingName || form.name, callbackPayload(cbSettings));
+      // Opening hours: a new queue with no schedule has nothing to save; a failed load is never sent.
+      step = 'opening hours';
+      if (hours && (editingName || hours.schedule_id)) await QueuesApi.saveHours(editingName || form.name, hoursPayload(hours));
       setModalOpen(false);
       await load();
     } catch (err) {
       const msg = err.response?.data?.error || err.message;
-      setFormError(queueSaved ? `The queue was saved, but the callback settings were not: ${msg}` : msg);
+      setFormError(queueSaved ? `The queue was saved, but the ${step} were not: ${msg}` : msg);
       if (queueSaved && !editingName) setEditingName(form.name);
       if (queueSaved) load();
     } finally {
@@ -329,6 +347,11 @@ export default function Queues() {
             ? <CallbackSettingsFields value={cbSettings} onChange={setCbSettings} businessZone={cbZone} />
             : <p className="text-xs text-ink-dim border-t border-border pt-4">
                 {cbLoadError ? 'Callback settings could not be loaded; they are left unchanged.' : 'Loading callback settings…'}
+              </p>}
+          {hours
+            ? <QueueHoursFields value={hours} onChange={setHours} schedules={schedules} queues={queues} selfName={editingName} />
+            : <p className="text-xs text-ink-dim border-t border-border pt-4">
+                {hoursLoadError ? 'Opening hours could not be loaded; they are left unchanged.' : 'Loading opening hours…'}
               </p>}
         </form>
       </Modal>}

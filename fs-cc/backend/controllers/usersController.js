@@ -10,7 +10,7 @@ const MONITOR_EXT_RE = /^[0-9]{2,15}$/;
 const MONITOR_GW_NUMBER_RE = /^\+?[0-9]{2,15}$/;
 const GATEWAY_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
-const VALID_PERMISSIONS = ['view_reports', 'change_agent_state', 'manage_break_codes', 'manage_dispositions', 'view_caller_id', 'view_activity_log'];
+const VALID_PERMISSIONS = ['view_reports', 'change_agent_state', 'manage_break_codes', 'manage_dispositions', 'view_caller_id', 'view_activity_log', 'manage_business_hours'];
 
 // Activity log (M2): who changed which account. Never records passwords or hashes.
 const auditUser = (req, action, user, oldValue, newValue) =>

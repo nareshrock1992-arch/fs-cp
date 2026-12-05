@@ -24,6 +24,7 @@
     "ws": "~8.21.0"
   },
   "devDependencies": {
+    "fengari": "^0.1.5",
     "nodemon": "^3.1.0",
     "vitest": "^1.6.0"
   }

@@ -84,6 +84,24 @@ export const Queues = {
   // Callback rules per queue (M8 part 3a)
   callbackSettings:     (name)           => api.get(`/queues/${encodeURIComponent(name)}/callback-settings`).then(r => r.data),
   saveCallbackSettings: (name, payload)  => api.put(`/queues/${encodeURIComponent(name)}/callback-settings`, payload).then(r => r.data),
+  // Opening hours per queue (M4a): which schedule, and what callers get when closed
+  hours:     (name)           => api.get(`/queues/${encodeURIComponent(name)}/hours`).then(r => r.data),
+  saveHours: (name, payload)  => api.put(`/queues/${encodeURIComponent(name)}/hours`, payload).then(r => r.data),
+};
+
+// ---- Business hours (M4a; read = staff, write = manage_business_hours) ----
+export const Schedules = {
+  list:        ()              => api.get('/schedules').then(r => r.data),
+  queueStatus: ()              => api.get('/schedules/queue-status').then(r => r.data),
+  phoneStatus: ()              => api.get('/schedules/phone-status').then(r => r.data),
+  get:         (id)            => api.get(`/schedules/${id}`).then(r => r.data),
+  create:      (payload)       => api.post('/schedules', payload).then(r => r.data),
+  update:      (id, payload)   => api.put(`/schedules/${id}`, payload).then(r => r.data),
+  remove:      (id)            => api.delete(`/schedules/${id}`),
+  addClosure:    (id, payload)      => api.post(`/schedules/${id}/closures`, payload).then(r => r.data),
+  updateClosure: (id, cid, payload) => api.put(`/schedules/${id}/closures/${cid}`, payload).then(r => r.data),
+  removeClosure: (id, cid)          => api.delete(`/schedules/${id}/closures/${cid}`),
+  check:       (id, date, time) => api.get(`/schedules/${id}/check`, { params: { date, time } }).then(r => r.data),
 };
 
 // ---- Live calls ----

@@ -55,6 +55,35 @@ describe('Activity log sentences (plain words, not field names)', () => {
     expect(describeActivity({ action: 'force_hangup', entity_type: 'call', new_value: { agent_id: 'sunday@default' }, result: 'ok' }))
       .toBe('Ended a call of agent sunday@default (force hang-up)');
   });
+  it('business hours: schedule, holiday and queue opening hours (M4a)', () => {
+    expect(describeActivity({ action: 'SCHEDULE_CREATED', entity_type: 'schedule', entity_id: '4', new_value: { name: 'Main office hours' } }))
+      .toBe('Business hours "Main office hours" created');
+    expect(describeActivity({ action: 'SCHEDULE_UPDATED', entity_type: 'schedule', entity_id: '4',
+      old_value: { name: 'Main', timezone: 'Asia/Dubai' }, new_value: { name: 'Main', timezone: 'Asia/Riyadh' } }))
+      .toBe('Business hours "Main" updated (timezone: Asia/Dubai → Asia/Riyadh)');
+    expect(describeActivity({ action: 'SCHEDULE_DELETED', entity_type: 'schedule', entity_id: '4', old_value: { name: 'Main' } }))
+      .toBe('Business hours "Main" deleted');
+    expect(describeActivity({ action: 'SCHEDULE_CLOSURE_CREATED', entity_type: 'schedule_closure', entity_id: '9',
+      new_value: { name: 'Eid', schedule_name: 'Main', start_date: '2027-03-30', end_date: '2027-04-01' } }))
+      .toBe('Holiday "Eid" created on business hours "Main" (2027-03-30 to 2027-04-01, closed all day)');
+    expect(describeActivity({ action: 'SCHEDULE_CLOSURE_CREATED', entity_type: 'schedule_closure', entity_id: '9',
+      new_value: { name: 'Eid', schedule_id: 1, start_date: '2027-03-30', end_date: '2027-03-30' } }))
+      .toBe('Holiday "Eid" created on business hours #1 (2027-03-30, closed all day)');
+    expect(describeActivity({ action: 'SCHEDULE_CLOSURE_DELETED', entity_type: 'schedule_closure', entity_id: '9',
+      old_value: { name: 'Staff event', start_date: '2026-12-24', end_date: '2026-12-24', open: '08:00', close: '12:00' } }))
+      .toBe('Holiday "Staff event" deleted (2026-12-24, open 08:00–12:00 only)');
+    expect(describeActivity({ action: 'QUEUE_HOURS_UPDATED', entity_type: 'queue_hours', entity_id: 'billing@default',
+      new_value: { schedule_id: 4, schedule_name: 'Main', closed_action: 'queue', closed_target: 'overnight@default' } }))
+      .toBe('Queue billing@default: opening hours set to "Main"; when closed: go to another queue overnight@default');
+    expect(describeActivity({ action: 'QUEUE_HOURS_REMOVED', entity_type: 'queue_hours', entity_id: 'billing@default', new_value: { schedule_id: null } }))
+      .toBe('Queue billing@default: opening hours removed (always open)');
+    // Only the changed fields are logged: a closed-action change alone must not read as "removed".
+    expect(describeActivity({ action: 'QUEUE_HOURS_UPDATED', entity_type: 'queue_hours', entity_id: 'billing@default',
+      new_value: { closed_action: 'number', closed_target: '+97142223333' } }))
+      .toBe('Queue billing@default: when closed: go to a number +97142223333');
+    expect(describeActivity({ action: 'USER_PERMISSIONS_SET', entity_id: 'sara', new_value: { permissions: ['manage_business_hours'] } }))
+      .toBe('User sara may now: manage business hours');
+  });
   it('unknown actions still read as words', () => {
     expect(describeActivity({ action: 'QUEUE_TIER_ADDED', entity_type: 'queue', entity_id: 'q1' }))
       .toBe('Queue tier added — queue q1');

@@ -3,7 +3,7 @@ import {
   Headphones, Search, WifiOff, AlertTriangle, RefreshCw,
   ChevronDown, ChevronRight, ListTree, CheckCircle2,
 } from 'lucide-react';
-import { Calls, Stats, Agents as AgentsApi } from '../api/client.js';
+import { Calls, Stats, Schedules, Agents as AgentsApi } from '../api/client.js';
 import { useSocketEvent } from '../api/socket.js';
 import { useAuth } from '../hooks/useAuth.js';
 import Panel, { LiveIndicator } from '../components/Panel.jsx';
@@ -386,6 +386,7 @@ export default function LiveOperations() {
   const [agents, setAgents] = useState([]);
   const [queueMax, setQueueMax] = useState({}); // { normalizedQueueName: max_wait_time }
   const [queueStats, setQueueStats] = useState([]);
+  const [hoursByQueue, setHoursByQueue] = useState({}); // { normalizedQueueName: queue-status row } (M4a)
   const [trend, setTrend] = useState([]);
   const [trendFailed, setTrendFailed] = useState(false);
   const [prequeue, setPrequeue] = useState({}); // chanUuid → masked pre-queue record
@@ -408,11 +409,18 @@ export default function LiveOperations() {
 
   // ── Single load: three canonical sources, resilient to partial failure ──────
   const load = useCallback(async () => {
-    const [cRes, aRes, qRes, pqRes, tRes] = await Promise.allSettled([
+    const [cRes, aRes, qRes, pqRes, tRes, hRes] = await Promise.allSettled([
       Calls.live(), Stats.liveAgents(), Stats.queues(), Calls.prequeue(),
       // Hourly figures change slowly: refresh at most once a minute (less DB load).
       Date.now() - trendAtRef.current > 60_000 ? Stats.callsTrend() : Promise.resolve(null),
+      // M4a: Open / Closed per queue that has business hours. Extra and non-fatal.
+      Schedules.queueStatus(),
     ]);
+    if (hRes.status === 'fulfilled') {
+      const map = {};
+      for (const h of (Array.isArray(hRes.value) ? hRes.value : [])) map[qn(h.queue)] = h;
+      setHoursByQueue(map);
+    } // on failure keep the last badges; a missing badge never hides a queue
     if (tRes.status === 'fulfilled') {
       if (tRes.value) { setTrend(Array.isArray(tRes.value) ? tRes.value : []); trendAtRef.current = Date.now(); setTrendFailed(false); }
     } else if (!trendAtRef.current) setTrendFailed(true); // keep the last good chart on a transient error
@@ -745,7 +753,7 @@ Use this only when the call is stuck. Everyone on the call is disconnected.`)) r
 
       {/* Queues + alerts */}
       <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
-        <QueuePerformance rows={queueRows} selected={queue} onSelect={setQueue} />
+        <QueuePerformance rows={queueRows} selected={queue} onSelect={setQueue} hours={hoursByQueue} />
         <AlertsPanel alerts={alerts} />
       </div>
 

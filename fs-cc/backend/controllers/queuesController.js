@@ -1,6 +1,7 @@
 import { query } from '../db/pool.js';
 import { cc } from '../services/eslService.js';
 import { writeAudit, staffActor } from '../services/auditService.js';
+import { requestRefresh } from '../services/hoursFileService.js';
 
 // Activity log (M2 follow-up): the queue settings an admin can change, in a fixed order.
 export const QUEUE_AUDIT_FIELDS = ['display_name', 'strategy', 'max_wait_time', 'max_queue_size',
@@ -151,6 +152,7 @@ export async function updateQueue(req, res) {
                        oldValue: { display_name: before?.display_name ?? null, ...changes.oldValue },
                        newValue: { display_name: updated.display_name, ...changes.newValue } });
   }
+  requestRefresh();   // M4b: keep the phone system hours files current
   res.json(updated);
 }
 
@@ -165,6 +167,7 @@ export async function deleteQueue(req, res) {
   } catch (err) {
     console.error('[queues] FreeSWITCH sync failed on delete:', err.message);
   }
+  requestRefresh();   // M4b: a deleted queue loses its hours file
   res.status(204).end();
 }
 

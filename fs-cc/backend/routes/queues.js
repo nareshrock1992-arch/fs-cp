@@ -5,6 +5,7 @@ import { requireAdmin } from '../middleware/auth.js';
 import { checkQueueDrift } from '../services/eslService.js';
 import { writeAndReloadXml, generateCallcenterXml } from '../utils/queueXml.js';
 import { getCallbackSettings, putCallbackSettings } from '../controllers/callbacksController.js';
+import { getQueueHours, putQueueHours } from '../controllers/schedulesController.js';
 
 const router = Router();
 
@@ -20,6 +21,8 @@ router.post('/export-xml', requireAdmin, asyncHandler(async (_req, res) => res.j
 router.get('/:queueName', asyncHandler(queues.getQueue));
 // M8 part 3a: callback rules per queue (read: any staff user; change: admin).
 router.get('/:queueName/callback-settings', asyncHandler(getCallbackSettings));
+// M4a: opening hours per queue (read: any staff user; change: admin). Saved only until 4b.
+router.get('/:queueName/hours',             asyncHandler(getQueueHours));
 
 // Admin-only mutations
 router.post('/',                             requireAdmin, asyncHandler(queues.createQueue));
@@ -29,5 +32,6 @@ router.post('/:queueName/tiers',             requireAdmin, asyncHandler(queues.a
 router.put('/:queueName/tiers/:agentId',     requireAdmin, asyncHandler(queues.setTier));
 router.delete('/:queueName/tiers/:agentId',  requireAdmin, asyncHandler(queues.removeTier));
 router.put('/:queueName/callback-settings',   requireAdmin, asyncHandler(putCallbackSettings));
+router.put('/:queueName/hours',               requireAdmin, asyncHandler(putQueueHours));
 
 export default router;
