@@ -349,7 +349,7 @@ done
 
 if command -v fs_cli &>/dev/null && fs_cli -x "status" 2>/dev/null | grep -q "UP"; then
   FS_CONF_LIVE=$(fs_cli -x "global_getvar conf_dir" 2>/dev/null | head -1 | tr -d '\r' || echo "")
-  FS_SCRIPT_LIVE=$(fs_cli -x "global_getvar scripts_dir" 2>/dev/null | head -1 | tr -d '\r' || echo "")
+  FS_SCRIPT_LIVE=$(fs_cli -x "global_getvar script_dir" 2>/dev/null | head -1 | tr -d '\r' || echo "")
   FS_REC_LIVE=$(fs_cli -x "global_getvar recordings_dir" 2>/dev/null | head -1 | tr -d '\r' || echo "")
 
   [[ "${FS_CONF_DIR}" == "${FS_CONF_LIVE}" ]] \
@@ -357,8 +357,8 @@ if command -v fs_cli &>/dev/null && fs_cli -x "status" 2>/dev/null | grep -q "UP
     || warn "FS_CONF_DIR=[${FS_CONF_DIR}] != FreeSWITCH conf_dir=[${FS_CONF_LIVE}]"
 
   [[ "${FS_SCRIPT_DIR}" == "${FS_SCRIPT_LIVE}" ]] \
-    && pass "FS_SCRIPT_DIR matches FreeSWITCH scripts_dir" \
-    || warn "FS_SCRIPT_DIR=[${FS_SCRIPT_DIR}] != FreeSWITCH scripts_dir=[${FS_SCRIPT_LIVE}]"
+    && pass "FS_SCRIPT_DIR matches FreeSWITCH script_dir" \
+    || warn "FS_SCRIPT_DIR=[${FS_SCRIPT_DIR}] != FreeSWITCH script_dir=[${FS_SCRIPT_LIVE}]"
 
   [[ "${FS_RECORDING_DIR}" == "${FS_REC_LIVE}" ]] \
     && pass "FS_RECORDING_DIR matches FreeSWITCH recordings_dir" \

@@ -35,6 +35,12 @@ const ALL_PERMISSIONS = [
     description: 'Create, edit, and enable/disable wrap-up outcomes and choose them per queue',
   },
   {
+    key:         'manage_business_hours',
+    group:       'Configuration',
+    label:       'Manage Business Hours',
+    description: 'Create and edit opening hours, holidays and closures',
+  },
+  {
     key:         'view_activity_log',
     group:       'Oversight',
     label:       'View Activity Log',

@@ -25,6 +25,7 @@ vi.mock('../../api/client.js', () => ({
     queues: vi.fn(async () => []), callsTrend: vi.fn(async () => []),
   },
   Agents: { setStatus: vi.fn() },
+  Schedules: { queueStatus: vi.fn(async () => []) },
 }));
 vi.mock('../../api/socket.js', () => ({ useSocketEvent: () => {} }));
 vi.mock('../../hooks/useAuth.js', () => ({ useAuth: () => ({ user: { id: 7, role: m.role, username: 'sara', permissions: [] } }) }));

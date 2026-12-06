@@ -8,7 +8,7 @@
 # The relay only trusts FreeSWITCH's certificate if it is signed by the CA in
 # SIP_RELAY_CA_FILE. This script uses ONE certificate for everything (the web
 # certificate in deploy/ssl), as the WebRTC production runbook recommends:
-#   1. FreeSWITCH WSS: <FS_CONF_DIR>/tls/wss.pem = deploy/ssl/privkey.pem + fullchain.pem
+#   1. FreeSWITCH WSS: <FreeSWITCH certs_dir>/wss.pem (FS_CERTS_DIR; on most installs <FS_CONF_DIR>/tls) = deploy/ssl/privkey.pem + fullchain.pem
 #      (the old wss.pem is kept as wss.pem.bak-<date>; dtls-srtp.pem is not touched)
 #   2. Relay trust:    SIP_RELAY_CA_FILE = deploy/ssl/ca.pem if you put your company /
 #      mkcert CA there, otherwise the certificate itself (self-signed certificate)
@@ -36,7 +36,7 @@ die()  { echo -e "${RED}  ERROR${NC} $1" >&2; exit 1; }
 [[ $(id -u) -eq 0 ]] || die "Run as root: sudo bash scripts/prepare-webrtc.sh"
 [[ -f "${ENV_FILE}" ]] || die "${ENV_FILE} not found. Create it first: bash scripts/make-env.sh"
 command -v openssl >/dev/null 2>&1 || die "openssl is not installed. Run: sudo apt-get install -y openssl"
-env_get() { grep -E "^$1=" "${ENV_FILE}" | tail -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
+env_get() { { grep -E "^$1=" "${ENV_FILE}" || true; } | tail -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
 
 MODE="$(env_get TELEPHONY_MODE)"; MODE="${MODE:-EXTERNAL_PBX}"
 if [[ "${MODE}" == "EXTERNAL_PBX" ]]; then
@@ -66,7 +66,16 @@ fi
 openssl x509 -in "${CERT}" -noout -checkend 2592000 >/dev/null || warn "The certificate expires within 30 days."
 
 # ── 1. FreeSWITCH wss.pem ────────────────────────────────────────────────────
-TLS_DIR="${CONF}/tls"
+# The folder the "internal" SIP profile really reads wss.pem from: FS_CERTS_DIR in .env if
+# set (manual override), else the profile's tls-cert-dir, else FreeSWITCH's certs_dir, else
+# the old default <FS_CONF_DIR>/tls.
+# shellcheck source=lib/fs-dirs.sh
+source "${SCRIPT_DIR}/lib/fs-dirs.sh"
+PROFILE_XML="$(env_get FS_SIP_PROFILE_DIR)"; PROFILE_XML="${PROFILE_XML:-${CONF}/sip_profiles}/internal.xml"
+TLS_DIR="$(env_get FS_CERTS_DIR)"
+[[ "${TLS_DIR}" == /* ]] || TLS_DIR="$(fs_wss_cert_dir "${PROFILE_XML}")"
+[[ "${TLS_DIR}" == /* ]] || { TLS_DIR="${CONF}/tls"; warn "Could not ask FreeSWITCH for its certificate folder; using ${TLS_DIR}. Check: fs_cli -x 'global_getvar certs_dir'"; }
+ok "FreeSWITCH certificate folder: ${TLS_DIR}"
 if [[ ! -d "${TLS_DIR}" ]]; then
   # New folder: give it FreeSWITCH's group (from FS_CONF_DIR) so a non-root FreeSWITCH can read wss.pem.
   install -d -m 750 "${TLS_DIR}"; chgrp "$(stat -c %g "${CONF}")" "${TLS_DIR}"

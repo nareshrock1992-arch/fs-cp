@@ -10,6 +10,7 @@ const PERMISSION_WORDS = {
   change_agent_state: 'change agent state',
   manage_break_codes: 'manage break codes',
   manage_dispositions: 'manage call outcomes',
+  manage_business_hours: 'manage business hours',
   view_caller_id: 'see full caller ID',
   view_activity_log: 'view activity log',
 };
@@ -101,9 +102,52 @@ function ofAgent(r) { return r.new_value?.agent_id ? ` of agent ${r.new_value.ag
 function listenPhone(v) { return `${v.monitor_extension}${v.monitor_gateway ? ` via ${v.monitor_gateway}` : ''}`; }
 function failed(r) { return r.result?.startsWith('failed') ? ` — ${r.result}` : ''; }
 
+// M4a: business hours. The backend names the actions; we read the entity type and the verb in the action.
+const verbOf = (action) => {
+  const a = String(action || '').toLowerCase();
+  if (/creat|add/.test(a)) return 'created';
+  if (/delet|remov/.test(a)) return 'deleted';
+  return 'updated';
+};
+const dayRange = (v) => {
+  if (!v?.start_date) return '';
+  const s = String(v.start_date).slice(0, 10); const e = String(v.end_date || v.start_date).slice(0, 10);
+  const when = s === e ? s : `${s} to ${e}`;
+  return ` (${when}${v.open && v.close ? `, open ${v.open}–${v.close} only` : ', closed all day'})`;
+};
+const CLOSED_ACTION_WORDS = { message: 'closed message then end', queue: 'go to another queue', number: 'go to a number' };
+const HOURS_ENTITY = {
+  schedule: (r) => {
+    const name = r.new_value?.name || r.old_value?.name || r.entity_id;
+    const v = verbOf(r.action);
+    const changed = v === 'updated' ? diffFields(
+      { name: r.old_value?.name, timezone: r.old_value?.timezone },
+      { name: r.new_value?.name, timezone: r.new_value?.timezone }) : '';
+    return `Business hours ${q(name)} ${v}${changed}`;
+  },
+  schedule_closure: (r) => {
+    const n = r.new_value || r.old_value || {};
+    // Older entries carry only the schedule number.
+    const sched = n.schedule_name ? q(n.schedule_name) : n.schedule_id != null ? `#${n.schedule_id}` : '';
+    return `Holiday ${q(n.name || r.entity_id)} ${verbOf(r.action)}${sched ? ` on business hours ${sched}` : ''}${dayRange(n)}`;
+  },
+  queue_hours: (r) => {
+    // The backend logs only the fields that changed (QUEUE_HOURS_UPDATED), or QUEUE_HOURS_REMOVED.
+    const nv = r.new_value || {};
+    if (verbOf(r.action) === 'deleted') return `Queue ${r.entity_id}: opening hours removed (always open)`;
+    const parts = [];
+    if (nv.schedule_id != null || nv.schedule_name) parts.push(`opening hours set to ${q(nv.schedule_name || `schedule ${nv.schedule_id}`)}`);
+    const act = CLOSED_ACTION_WORDS[nv.closed_action];
+    if (act) parts.push(`when closed: ${act}${nv.closed_target ? ` ${nv.closed_target}` : ''}`);
+    else if (nv.closed_target) parts.push(`closed target ${nv.closed_target}`);
+    if ('closed_message' in nv) parts.push('closed message changed');
+    return `Queue ${r.entity_id}: ${parts.length ? parts.join('; ') : 'opening hours updated'}`;
+  },
+};
+
 /** Plain-language description of one activity row. */
 export function describeActivity(row) {
-  const fn = SENTENCES[row?.action];
+  const fn = SENTENCES[row?.action] || HOURS_ENTITY[row?.entity_type];
   if (fn) {
     try { return fn(row); } catch { /* fall through to the generic text */ }
   }

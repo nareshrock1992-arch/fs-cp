@@ -61,6 +61,14 @@ export const config = {
     sipDomain: process.env.FS_SIP_DOMAIN || '',
   },
 
+  // M4b — queue calls follow business hours. Folder where the backend writes one
+  // small hours file per scheduled queue; FreeSWITCH's cc_hours.lua reads it.
+  // Unset → the writer is off (no files, no timer; status enabled:false) and calls
+  // go to the queues as before. Lab: /opt/freeswitch/var/lib/freeswitch/cc-hours
+  hours: {
+    dir: process.env.CC_HOURS_DIR || null,
+  },
+
   // Business/reporting timezone — the ONLY thing that defines business-day
   // (calendar) boundaries for reports, dashboards and history. It is deliberately
   // decoupled from the container tz, the Node process tz, the PostgreSQL session

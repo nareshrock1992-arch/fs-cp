@@ -16,6 +16,7 @@ const Reports = lazy(() => import('./pages/Reports.jsx'));
 const AgentPerformanceDashboard = lazy(() => import('./pages/AgentPerformanceDashboard.jsx'));
 const UserManagement = lazy(() => import('./pages/UserManagement.jsx'));
 const BreakCodes = lazy(() => import('./pages/BreakCodes.jsx'));
+const BusinessHours = lazy(() => import('./pages/BusinessHours.jsx'));
 const DispositionCodes = lazy(() => import('./pages/DispositionCodes.jsx'));
 const ActivityLog = lazy(() => import('./pages/ActivityLog.jsx'));
 const Wallboard = lazy(() => import('./pages/Wallboard.jsx'));
@@ -51,6 +52,16 @@ function BreakCodesRoute({ children }) {
   const canManage =
     user?.role === 'admin' ||
     (Array.isArray(user?.permissions) && user.permissions.includes('manage_break_codes'));
+  if (!canManage) return <Navigate to="/" replace />;
+  return children;
+}
+
+function BusinessHoursRoute({ children }) {
+  const { user, isAuth } = useAuth();
+  if (!isAuth) return <Navigate to="/login" replace />;
+  const canManage =
+    user?.role === 'admin' ||
+    (Array.isArray(user?.permissions) && user.permissions.includes('manage_business_hours'));
   if (!canManage) return <Navigate to="/" replace />;
   return children;
 }
@@ -149,6 +160,14 @@ export default function App() {
             <BreakCodesRoute>
               <BreakCodes />
             </BreakCodesRoute>
+          }
+        />
+        <Route
+          path="business-hours"
+          element={
+            <BusinessHoursRoute>
+              <BusinessHours />
+            </BusinessHoursRoute>
           }
         />
         <Route

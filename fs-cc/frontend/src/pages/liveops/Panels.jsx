@@ -2,6 +2,7 @@ import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from 'recharts';
 import Panel from '../../components/Panel.jsx';
 import EmptyState from '../../components/EmptyState.jsx';
+import HoursBadge from '../../components/HoursBadge.jsx';
 
 export function fmtDur(sec) {
   if (sec == null || sec < 0) return '—';
@@ -50,7 +51,7 @@ const HEALTH = {
   idle:     { dot: 'bg-status-loggedout', label: 'No agents' },
 };
 
-export function QueuePerformance({ rows, selected, onSelect }) {
+export function QueuePerformance({ rows, selected, onSelect, hours = {} }) {
   return (
     <Panel title="Queue performance" eyebrow="Live + today" count={rows.length} noPad>
       {rows.length === 0 ? (
@@ -73,7 +74,10 @@ export function QueuePerformance({ rows, selected, onSelect }) {
                   <tr key={q.name} className={`tr-row cursor-pointer ${active ? 'bg-primary/5' : ''}`}
                     onClick={() => onSelect(active ? 'All' : q.name)} aria-selected={active}
                     title={active ? 'Show all queues' : `Show only ${q.display}`}>
-                    <td className="td font-medium">{q.display}</td>
+                    <td className="td font-medium">
+                      {q.display}
+                      {hours[q.name] && <span className="ml-2 align-middle" data-testid="queue-hours-badge"><HoursBadge now={hours[q.name]} /></span>}
+                    </td>
                     <td className={`td tabular-nums font-semibold ${q.waiting ? 'text-status-ringing' : 'text-ink-dim'}`}>{q.waiting}</td>
                     <td className={`td tabular-nums ${q.breached ? 'text-status-error font-semibold' : ''}`}>{fmtDur(q.longest)}</td>
                     <td className="td tabular-nums whitespace-nowrap">

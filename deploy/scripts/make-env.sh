@@ -105,33 +105,36 @@ set_v BUSINESS_TIMEZONE "${REPLY_VALUE}"
 
 # ── 3. FreeSWITCH on this server ─────────────────────────────────────────────
 head1 "3/7  FreeSWITCH on this server"
-if [[ -d /opt/freeswitch/etc/freeswitch ]]; then
-  FS_LAYOUT="source (/opt/freeswitch)"
-  set_v FS_BASE_DIR /opt/freeswitch
-  set_v FS_CONF_DIR /opt/freeswitch/etc/freeswitch
-  set_v FS_SCRIPT_DIR /opt/freeswitch/share/freeswitch/scripts
-  set_v FS_SOUND_DIR /opt/freeswitch/share/freeswitch/sounds
-  set_v FS_RECORDING_DIR /opt/freeswitch/var/lib/freeswitch/recordings
-  set_v FS_STORAGE_DIR /opt/freeswitch/var/lib/freeswitch/storage
-  set_v FS_DB_DIR /opt/freeswitch/var/lib/freeswitch/db
-  set_v FS_LOG_DIR /opt/freeswitch/var/log/freeswitch
-elif [[ -d /etc/freeswitch ]]; then
-  FS_LAYOUT="package (/etc/freeswitch)"
-  set_v FS_BASE_DIR /usr/share/freeswitch
-  set_v FS_CONF_DIR /etc/freeswitch
-  set_v FS_SCRIPT_DIR /usr/share/freeswitch/scripts
-  set_v FS_SOUND_DIR /usr/share/freeswitch/sounds
-  set_v FS_RECORDING_DIR /var/lib/freeswitch/recordings
-  set_v FS_STORAGE_DIR /var/lib/freeswitch/storage
-  set_v FS_DB_DIR /var/lib/freeswitch/db
-  set_v FS_LOG_DIR /var/log/freeswitch
-else
-  die "FreeSWITCH configuration not found in /opt/freeswitch/etc/freeswitch or /etc/freeswitch.\n       Install FreeSWITCH first (see the guide, step 1)."
+# Ask FreeSWITCH for its folders (works for every install type); known layouts only
+# when FreeSWITCH cannot be asked; otherwise ask the admin for the main folder.
+# shellcheck source=lib/fs-dirs.sh
+source "${SCRIPT_DIR}/lib/fs-dirs.sh"
+fs_detect_dirs
+if [[ -z "${FSD[conf]:-}" ]]; then
+  die "FreeSWITCH did not answer and its folders are not in a known place.\n       Start FreeSWITCH (check: sudo fs_cli -x status) so this script can ask it, then run this script again."
 fi
+FS_LAYOUT="${FSD_HOW}"
+set_v FS_BASE_DIR "${FSD[base]}"
+set_v FS_CONF_DIR "${FSD[conf]}"
+set_v FS_SCRIPT_DIR "${FSD[script]}"
+set_v FS_SOUND_DIR "${FSD[sounds]}"
+set_v FS_RECORDING_DIR "${FSD[recordings]}"
+set_v FS_STORAGE_DIR "${FSD[storage]}"
+set_v FS_DB_DIR "${FSD[db]}"
+set_v FS_LOG_DIR "${FSD[log]}"
+# FS_CERTS_DIR stays empty: prepare-webrtc.sh reads the SIP profile's own certificate folder.
+set_v FS_CERTS_DIR ""
+for k in FS_BASE_DIR FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_DB_DIR FS_LOG_DIR; do
+  [[ "${V[$k]}" == /* ]] || die "FreeSWITCH gave no folder for ${k}. Check FreeSWITCH is running: fs_cli -x status"
+done
 set_v FS_DIALPLAN_DIR "${V[FS_CONF_DIR]}/dialplan"
 set_v FS_DIRECTORY_DIR "${V[FS_CONF_DIR]}/directory"
 set_v FS_SIP_PROFILE_DIR "${V[FS_CONF_DIR]}/sip_profiles"
-ok "FreeSWITCH install type: ${FS_LAYOUT}"
+ok "FreeSWITCH folders found (${FS_LAYOUT}):"
+for k in FS_CONF_DIR FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_STORAGE_DIR FS_LOG_DIR; do
+  printf "      %-17s %s\n" "${k}" "${V[$k]}"
+done
+yesno "Are these FreeSWITCH folders right?" "y" || die "Nothing written. Fix FreeSWITCH (or start it) and run this script again."
 for d in FS_SCRIPT_DIR FS_SOUND_DIR FS_RECORDING_DIR FS_LOG_DIR; do
   [[ -d "${V[$d]}" ]] || warn "${d} folder ${V[$d]} does not exist yet (prepare-directories.sh will create it)."
 done

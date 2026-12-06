@@ -10,13 +10,16 @@ const m = vi.hoisted(() => ({
   list: vi.fn(), cancel: vi.fn(), release: vi.fn(),
   queues: vi.fn(), drift: vi.fn(), update: vi.fn(), create: vi.fn(),
   cbGet: vi.fn(), cbSave: vi.fn(), agents: vi.fn(),
+  hoursGet: vi.fn(), hoursSave: vi.fn(), schedules: vi.fn(),
 }));
 vi.mock('../../api/client.js', () => ({
   Callbacks: { list: m.list, cancel: m.cancel, release: m.release },
   Queues: {
     list: m.queues, drift: m.drift, update: m.update, create: m.create, get: vi.fn(), remove: vi.fn(),
     addTier: vi.fn(), setTier: vi.fn(), removeTier: vi.fn(), callbackSettings: m.cbGet, saveCallbackSettings: m.cbSave,
+    hours: m.hoursGet, saveHours: m.hoursSave,
   },
+  Schedules: { list: m.schedules },
   Agents: { list: m.agents },
 }));
 vi.mock('../../hooks/useAuth.js', () => ({ useAuth: () => ({ user: { role: 'admin', username: 'admin' } }) }));
@@ -37,6 +40,8 @@ const setInput = (el, v) => act(async () => {
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   Object.values(m).forEach((f) => f.mockReset());
+  m.hoursGet.mockResolvedValue({ schedule_id: null, closed_action: 'message', closed_target: null, closed_message: null });
+  m.hoursSave.mockResolvedValue({}); m.schedules.mockResolvedValue([]);
   host = document.createElement('div'); document.body.appendChild(host);
   root = createRoot(host);
   window.confirm = () => true;

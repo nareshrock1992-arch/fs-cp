@@ -25,12 +25,25 @@ const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 // The wall-clock that timezone `tz` shows for a given absolute UTC instant,
 // expressed as a "naive-UTC" epoch (i.e. the local Y-M-D H:M:S packed via Date.UTC).
 // The difference (wall - utc) is exactly the zone's UTC offset at that instant.
+// Formatters are cached per zone: building an Intl.DateTimeFormat is far slower than
+// using one, and the M4b hours files call this thousands of times per run. Same output.
+const wallFormatters = new Map();
+function wallFormatter(tz) {
+  let dtf = wallFormatters.get(tz);
+  if (!dtf) {
+    dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    if (wallFormatters.size >= 64) wallFormatters.clear();
+    wallFormatters.set(tz, dtf);
+  }
+  return dtf;
+}
+
 function wallClockMs(utcMs, tz) {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz, hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
+  const dtf = wallFormatter(tz);
   const p = {};
   for (const { type, value } of dtf.formatToParts(new Date(utcMs))) p[type] = value;
   // 'h23' can render midnight as hour "24" in some engines — normalize to 0.
