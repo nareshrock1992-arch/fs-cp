@@ -64,6 +64,24 @@ Create `/etc/cron.d/omni-backup`:
 
 ## PostgreSQL Restore
 
+### Restore the automatic backup taken before start (OPS-4)
+
+Every `docker compose up -d` first saves both databases in `backups/postgres/auto/`
+(`<date>-fs_cc.dump`, `<date>-fs_enrs.dump`, UTC time, newest 5 kept). Use these after a failed upgrade:
+
+```bash
+ls -l backups/postgres/auto/                       # pick the files from just before the upgrade
+# 1. Stop the applications (postgres keeps running)
+docker compose stop cc-backend enrs-backend cc-frontend enrs-frontend agent-desktop nginx
+# 2. Put the database back exactly as it was (example: CC database)
+#    (sudo: the backup files can be read by root only)
+sudo sh -c 'docker compose exec -T postgres pg_restore -U postgres -d fs_cc --clean --if-exists --no-owner --role=fs_cc_user \
+  < backups/postgres/auto/20261212-101500-fs_cc.dump'
+# 3. Start the release that belongs to this backup (the OLD release folder after a failed upgrade)
+cd <old release>/deploy && docker compose up -d --no-build
+```
+Copy the newest auto backups somewhere safe before a second attempt: each start replaces the oldest one.
+
 ### Restore a single database
 
 ```bash
