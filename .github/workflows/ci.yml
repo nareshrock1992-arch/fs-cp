@@ -25,8 +25,11 @@ jobs:
       - name: No Windows line endings in scripts and config
         # A CRLF entrypoint made the first 1.5.0 images unable to start ("/bin/sh\r").
         run: |
-          bad=$(git ls-files -z -- '*.sh' '*.yml' '*.yaml' '*.lua' '*.conf' '*Dockerfile' 'deploy/**' \
-                | xargs -0 -r grep -lI $'\r' -- 2>/dev/null || true)
+          set +e
+          bad=$(git grep -lI -e $'\r' -- '*.sh' '*.yml' '*.yaml' '*.lua' '*.conf' '*Dockerfile' 'deploy/**')
+          rc=$?
+          set -e
+          [ "$rc" -le 1 ] || { echo "git grep failed ($rc)"; exit 1; }
           if [ -n "$bad" ]; then echo "Files with CRLF:"; echo "$bad"; exit 1; fi
           echo "all LF"
 
@@ -44,6 +47,7 @@ jobs:
       - name: Script self-tests
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq netcat-openbsd >/dev/null
+          docker pull -q redis:7-alpine   # compose-parity.test.sh never pulls by itself
           rc=0
           for t in deploy/scripts/tests/*.test.sh; do
             echo "::group::$t"
