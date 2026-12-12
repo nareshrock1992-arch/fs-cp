@@ -94,6 +94,40 @@ services:
       options: { max-size: "50m", max-file: "3" }
 
   ##############################################################################
+  # DATABASE BACKUP BEFORE START (OPS-4)
+  ##############################################################################
+  # One-shot: on every `docker compose up -d` it dumps fs_cc and fs_enrs into
+  # ./backups/postgres/auto (newest PRESTART_BACKUP_KEEP kept, default 5) BEFORE the
+  # backends start and run their database migrations. If the dump fails the backends
+  # do not start; `docker compose logs db-backup` says why. PRESTART_BACKUP=off skips it.
+  # Uses the postgres image already shipped with the release (no new image).
+
+  db-backup:
+    image: postgres:16-alpine
+    container_name: omni-db-backup
+    restart: "no"
+    networks:
+      - omni-net
+    entrypoint: ["/bin/sh", "/prestart-backup.sh"]
+    volumes:
+      - ./scripts/prestart-backup.sh:/prestart-backup.sh:ro
+      - ./backups/postgres:/backups
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_ADMIN_USER}
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      CC_DB_NAME: ${CC_DB_NAME}
+      ENRS_DB_NAME: ${ENRS_DB_NAME}
+      PRESTART_BACKUP: ${PRESTART_BACKUP:-on}
+      PRESTART_BACKUP_KEEP: ${PRESTART_BACKUP_KEEP:-5}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  ##############################################################################
   # REDIS
   ##############################################################################
   # DB 0 → fs-cc | DB 1 → fs-enrs
@@ -234,6 +268,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-backup:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${CC_BACKEND_PORT}/api/health || exit 1"]
       interval: 15s
@@ -401,6 +437,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-backup:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       piper:

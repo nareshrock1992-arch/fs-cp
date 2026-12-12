@@ -18,3 +18,8 @@ logs/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Database dumps (full customer data) — never commit. Keep the folder markers only.
+backups/**/*
+!backups/*/
+!backups/*/.gitkeep

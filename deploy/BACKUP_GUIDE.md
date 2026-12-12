@@ -64,6 +64,35 @@ Create `/etc/cron.d/omni-backup`:
 
 ## PostgreSQL Restore
 
+### Restore the automatic backup taken before start (OPS-4)
+
+Every `docker compose up -d` first saves both databases in `backups/postgres/auto/`
+(`<date>-fs_cc.dump`, `<date>-fs_enrs.dump`, UTC time, newest 5 kept). Use these after a failed upgrade.
+Only `docker compose up -d` takes this backup (`docker compose start` and `restart` do not), so always
+upgrade with `up -d`.
+Run the commands in the `deploy/` folder. `postgres` below is `POSTGRES_ADMIN_USER` from `.env`
+(default `postgres`); `fs_cc_user` / `fs_enrs_user` are `CC_DB_USER` / `ENRS_DB_USER`.
+
+```bash
+sudo ls -l backups/postgres/auto/        # pick the pair from just before the upgrade (root-only files)
+# 1. Copy the chosen pair somewhere safe first: every start replaces the oldest backup
+sudo cp -p backups/postgres/auto/20261212-101500-fs_* /root/
+# 2. Stop the applications (postgres keeps running)
+sudo docker compose stop cc-backend enrs-backend cc-frontend enrs-frontend agent-desktop nginx
+# 3. Empty each database and give it back to its application user
+sudo docker compose exec postgres psql -U postgres -c "DROP DATABASE fs_cc WITH (FORCE);" -c "CREATE DATABASE fs_cc OWNER fs_cc_user;"
+sudo docker compose exec postgres psql -U postgres -c "DROP DATABASE fs_enrs WITH (FORCE);" -c "CREATE DATABASE fs_enrs OWNER fs_enrs_user;"
+# 4. Load the backups as the application users
+sudo sh -c 'docker compose exec -T postgres pg_restore -U postgres -d fs_cc --no-owner --role=fs_cc_user < /root/20261212-101500-fs_cc.dump'
+sudo sh -c 'docker compose exec -T postgres pg_restore -U postgres -d fs_enrs --no-owner --role=fs_enrs_user < /root/20261212-101500-fs_enrs.dump'
+#    Expected: "errors ignored on restore: 2" (two default-privilege lines only the admin may set). Set them now:
+sudo docker compose exec postgres psql -U postgres -d fs_cc -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO fs_cc_user; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO fs_cc_user;"
+sudo docker compose exec postgres psql -U postgres -d fs_enrs -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO fs_enrs_user; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO fs_enrs_user;"
+# 5. Start the release that belongs to these backups (the OLD release folder after a failed upgrade)
+cd <old release>/deploy && sudo docker compose up -d --no-build
+```
+If the old release also has this backup step, starting it takes one more backup first; that is expected.
+
 ### Restore a single database
 
 ```bash
