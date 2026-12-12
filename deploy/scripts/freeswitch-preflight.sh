@@ -13,7 +13,9 @@
 # Agent subnets: the networks the agents' browsers are on. If the browser phone's network
 # is not allowed by the profile's candidate ACL, calls drop right after Answer (SOP-001).
 # Give them with --agent-subnet (repeat it) or AGENT_SUBNETS="cidr cidr" in .env.
-# Without them only the server's own network is checked.
+# Without them only the server's own network is checked. Each network is checked at its first and
+# last usable address (a list that allows only part of a network can still pass).
+# Without sudo, the FreeSWITCH environment (ENS key) and the ufw firewall are not checked.
 #
 # Secrets: the ESL password is read from .env and sent to FreeSWITCH over a local socket
 # (never on a command line, never printed). FS_INTERNAL_KEY is only checked for "set".
@@ -27,13 +29,16 @@ PROFILE="internal"
 SUBNETS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --agent-subnet) SUBNETS+=("$2"); shift 2 ;;
-    --profile)      PROFILE="$2"; shift 2 ;;
-    --env)          ENV_FILE="$2"; shift 2 ;;
-    -h|--help)      sed -n 2,20p "$0"; exit 0 ;;
+    --agent-subnet|--profile|--env)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "$1 needs a value (see --help)"; exit 2; }
+      case "$1" in --agent-subnet) SUBNETS+=("$2") ;; --profile) PROFILE="$2" ;; --env) ENV_FILE="$2" ;; esac
+      shift 2 ;;
+    -h|--help)      sed -n 2,23p "$0"; exit 0 ;;
     *) echo "Unknown option $1 (see --help)"; exit 2 ;;
   esac
 done
+
+[[ "${PROFILE}" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "--profile: letters, digits, . _ - only"; exit 2; }
 
 if [[ -t 1 ]]; then G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; N='\033[0m'; else G=''; Y=''; R=''; N=''; fi
 NP=0; NN=0; NF=0
@@ -52,6 +57,9 @@ env_get() {
 source "${SCRIPT_DIR}/lib/fs-dirs.sh"
 CLI="$(fs_cli_path)"
 fsx() { timeout 8 "${CLI}" -x "$1" 2>/dev/null | tr -d '\r'; }
+# every value of <param name="$2" value="..."/> in file $1, comments ignored, one per line
+xml_params() { perl -0777 -ne 's/<!--.*?-->//gs; print "$1\n" while /<param\s+name="'"$2"'"\s+value="([^"]*)"/g' "$1" 2>/dev/null; }
+xml_param()  { xml_params "$1" "$2" | head -1; }
 
 echo "FreeSWITCH preflight — $(date '+%Y-%m-%d %H:%M') — read-only, changes nothing"
 [[ -f "${ENV_FILE}" ]] && echo "Settings: ${ENV_FILE}" || echo "Settings: no .env found (${ENV_FILE}); only FreeSWITCH itself is checked"
@@ -97,34 +105,52 @@ done
 head_ "Control connection (ESL)"
 ESL_CONF="$(fs_var conf_dir)/autoload_configs/event_socket.conf.xml"
 ESL_PORT="$(env_get FS_ESL_PORT)"; ESL_PORT="${ESL_PORT:-8021}"
-ESL_PW="$(env_get FS_ESL_PASSWORD)"
+[[ "${ESL_PORT}" =~ ^[0-9]{1,5}$ ]] || { fail "FS_ESL_PORT in .env is not a port number." "Set FS_ESL_PORT=8021 (or the port in event_socket.conf.xml)."; ESL_PORT=""; }
+ESL_HOST="$(env_get FS_ESL_HOST)"
+# How the backends reach ESL: host.docker.internal = Docker (bridge network), 127.0.0.1/localhost = PM2 on this host.
+DOCKER_ESL=no; [[ "${ESL_HOST}" == host.docker.internal ]] && DOCKER_ESL=yes
+LISTEN=""
 if [[ -f "${ESL_CONF}" ]]; then
-  LISTEN="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /name="listen-ip"\s+value="([^"]*)"/' "${ESL_CONF}" 2>/dev/null)"
+  LISTEN="$(xml_param "${ESL_CONF}" listen-ip)"
   case "${LISTEN}" in
-    0.0.0.0|::|"[::]") note "ESL listens on all addresses (${LISTEN}) — fine only if port ${ESL_PORT} is blocked from outside." "Firewall: allow ${ESL_PORT}/tcp only from this server / the Docker network." ;;
-    127.0.0.1|::1) note "ESL listens on ${LISTEN} only — the Docker backends reach it only if they use host networking." "If the backends show 'ESL disconnected', set listen-ip to the Docker bridge address or 0.0.0.0 with an esl_clients ACL." ;;
+    0.0.0.0|::|"[::]") note "ESL listens on all addresses (${LISTEN}): fine only if port ${ESL_PORT} is blocked from outside." "Firewall: allow ${ESL_PORT}/tcp only from this server and the Docker network." ;;
+    127.0.0.1|::1)
+      if [[ "${DOCKER_ESL}" == yes ]]; then
+        fail "ESL listens on ${LISTEN} only, but the Docker backends (FS_ESL_HOST=host.docker.internal) connect from the Docker network: they cannot control calls." \
+             "Set listen-ip in event_socket.conf.xml to the address host.docker.internal resolves to (usually 172.17.0.1) or 0.0.0.0 with an esl_clients ACL, then restart FreeSWITCH in a quiet moment."
+      else pass "ESL listens on ${LISTEN}:${ESL_PORT} (backends on this host)"; fi ;;
     "") note "event_socket.conf.xml has no listen-ip." ;;
     *) pass "ESL listens on ${LISTEN}:${ESL_PORT}" ;;
   esac
-  ACLP="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /name="apply-inbound-acl"\s+value="([^"]*)"/' "${ESL_CONF}" 2>/dev/null)"
+  ACLP="$(xml_param "${ESL_CONF}" apply-inbound-acl)"
   [[ -n "${ACLP}" ]] && pass "ESL accepts connections only from ACL '${ACLP}'" || note "ESL has no apply-inbound-acl: any host that reaches port ${ESL_PORT} may try the password." "Add <param name=\"apply-inbound-acl\" value=\"esl_clients\"/> and list the Docker network in acl.conf.xml."
 else
   note "Could not read ${ESL_CONF}."
 fi
-if [[ -n "${ESL_PW}" ]]; then
+ESL_PW="$(env_get FS_ESL_PASSWORD)"
+if [[ -n "${ESL_PW}" && -n "${ESL_PORT}" ]]; then
   [[ "${ESL_PW}" == ClueCon ]] && fail "FS_ESL_PASSWORD is the FreeSWITCH default (ClueCon)." "Run: sudo bash scripts/prepare-freeswitch.sh (sets a strong password on both sides)."
-  if exec 3<>"/dev/tcp/127.0.0.1/${ESL_PORT}" 2>/dev/null; then
-    read -r -t 3 _l <&3; read -r -t 3 _l <&3; read -r -t 3 _l <&3 || true
-    printf 'auth %s\n\n' "${ESL_PW}" >&3
-    REPLY_=""; for _ in 1 2 3; do read -r -t 3 l <&3 || break; [[ "${l}" == Reply-Text:* ]] && REPLY_="${l}"; done
-    exec 3>&- 3<&-
-    if [[ "${REPLY_}" == *"+OK"* ]]; then pass "The ESL password in .env is accepted by FreeSWITCH"
-    else fail "FreeSWITCH refuses the ESL password in .env (backends cannot control calls)." "Run: sudo bash scripts/prepare-freeswitch.sh, then: docker compose up -d"; fi
+  # Test where FreeSWITCH listens (this script runs on the FreeSWITCH host). Never traced: the password is in this block.
+  { set +x; } 2>/dev/null
+  TGT="${LISTEN}"; case "${TGT}" in ""|0.0.0.0|::|"[::]"|::1) TGT=127.0.0.1 ;; esac
+  if exec 3<>"/dev/tcp/${TGT}/${ESL_PORT}" 2>/dev/null; then
+    CT=""; while read -r -t 3 l <&3; do l="${l%$'\r'}"; [[ -z "${l}" ]] && break; [[ "${l}" == Content-Type:* ]] && CT="${l}"; done
+    if [[ "${CT}" == *rude-rejection* ]]; then
+      exec 3>&- 3<&-
+      note "ESL refused this server's own address (${TGT}) by its ACL, so the password could not be tested here." "Normal when the ACL lists only the Docker network. Check the backend logs for 'ESL connected' instead."
+    else
+      printf 'auth %s\n\n' "${ESL_PW}" >&3
+      REPLY_=""; while read -r -t 3 l <&3; do l="${l%$'\r'}"; [[ -z "${l}" ]] && break; [[ "${l}" == Reply-Text:* ]] && REPLY_="${l}"; done
+      exec 3>&- 3<&-
+      if [[ "${REPLY_}" == *"+OK"* ]]; then pass "The ESL password in .env is accepted by FreeSWITCH"
+      else fail "FreeSWITCH refuses the ESL password in .env (backends cannot control calls)." "Run: sudo bash scripts/prepare-freeswitch.sh, then: docker compose up -d"; fi
+    fi
   else
-    note "Could not connect to 127.0.0.1:${ESL_PORT} from this server to test the password." "Check listen-ip and the port in event_socket.conf.xml."
+    note "Could not connect to ${TGT}:${ESL_PORT} to test the password." "Check listen-ip and the port in event_socket.conf.xml."
   fi
+  unset ESL_PW
 else
-  note "FS_ESL_PASSWORD not in .env — ESL login not tested."
+  note "FS_ESL_PASSWORD not in .env: ESL login not tested."
 fi
 
 # ── 5. SIP profile, browser phone transport, addresses ───────────────────────
@@ -139,7 +165,7 @@ else
   WSS="$(pfield WSS-BIND-URL)"
   if [[ -n "${WSS}" ]]; then pass "Browser phone port: ${WSS}"
   elif [[ "${MODE}" == EXTERNAL_PBX ]]; then note "No WSS port on '${PROFILE}' (TELEPHONY_MODE=EXTERNAL_PBX: browser phone not used)."
-  else fail "No WSS port on '${PROFILE}' — the browser phone cannot connect." "Add <param name=\"wss-binding\" value=\":7443\"/> to the profile, then: fs_cli -x 'sofia profile ${PROFILE} restart'"; fi
+  else fail "No WSS port on '${PROFILE}' — the browser phone cannot connect." "Add <param name=\"wss-binding\" value=\":7443\"/> to the profile, then in a quiet moment: fs_cli -x 'sofia profile ${PROFILE} restart' (calls on this profile drop)"; fi
   SRVIP="$(env_get SERVER_IP)"
   for f in Ext-RTP-IP Ext-SIP-IP; do
     v="$(pfield "${f}")"
@@ -154,36 +180,48 @@ fi
 # ── 6. Candidate ACL: can agent browsers send media? (SOP-001) ───────────────
 head_ "Browser phone networks (call drops after Answer)"
 PXML="$(env_get FS_SIP_PROFILE_DIR)"; PXML="${PXML:-$(fs_var conf_dir)/sip_profiles}/${PROFILE}.xml"
-CACL=""
-[[ -f "${PXML}" ]] && CACL="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /name="apply-candidate-acl"\s+value="([^"]*)"/' "${PXML}" 2>/dev/null)"
-if [[ -z "${CACL}" ]]; then
+CACLS=()
+[[ -f "${PXML}" ]] && mapfile -t CACLS < <(xml_params "${PXML}" apply-candidate-acl)
+if [[ ${#CACLS[@]} -eq 0 ]]; then
   note "No active apply-candidate-acl in ${PXML}: FreeSWITCH accepts media candidates from any network." "Fine for most sites; set it only to limit where media may come from."
 else
-  pass "Profile allows media candidates from ACL '${CACL}'"
+  pass "Profile allows media candidates from ACL(s): ${CACLS[*]}"
   read -r -a extra <<< "$(env_get AGENT_SUBNETS)"
   SUBNETS+=("${extra[@]}")
   if [[ ${#SUBNETS[@]} -eq 0 ]]; then
-    own="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | head -1)"
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    own="$(ip -4 -o addr show ${dev:+dev "${dev}"} scope global 2>/dev/null | awk '{print $4}' | head -1)"
     [[ -n "${own}" ]] && SUBNETS=("${own}")
-    note "No agent networks given — checking only this server's network (${own:-unknown})." "Run again with --agent-subnet <cidr> for every network your agents use (office, VPN, home)."
+    note "No agent networks given: checking only this server's network (${own:-unknown})." "Run again with --agent-subnet <cidr> for every network your agents use (office, VPN, home), or set AGENT_SUBNETS in .env."
   fi
+  ip2n() { local IFS=.; set -- $1; echo $(( ($1<<24) + ($2<<16) + ($3<<8) + $4 )); }
+  n2ip() { echo "$(( ($1>>24)&255 )).$(( ($1>>16)&255 )).$(( ($1>>8)&255 )).$(( $1&255 ))"; }
+  allowed() { local l; for l in "${CACLS[@]}"; do [[ "$(fsx "acl $1 ${l}")" == true ]] && return 0; done; return 1; }
   for cidr in "${SUBNETS[@]}"; do
-    [[ "${cidr}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)(/[0-9]+)?$ ]] || { note "'${cidr}' is not an IPv4 network — skipped."; continue; }
-    ip_="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.$(( BASH_REMATCH[4] + 1 > 254 ? 254 : BASH_REMATCH[4] + 1 ))"
-    r="$(fsx "acl ${ip_} ${CACL}")"
-    if [[ "${r}" == true ]]; then pass "Agents on ${cidr} are allowed by '${CACL}'"
-    else fail "Agents on ${cidr} are NOT allowed by '${CACL}': their browser-phone calls drop right after Answer." \
-              "Add <node type=\"allow\" cidr=\"${cidr}\"/> to an ACL list in autoload_configs/acl.conf.xml and use that list in apply-candidate-acl, then: fs_cli -x reloadacl && fs_cli -x 'sofia profile ${PROFILE} restart'"; fi
+    if ! [[ "${cidr}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]] \
+       || (( BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 255 || BASH_REMATCH[4] > 255 || ${BASH_REMATCH[6]:-32} > 32 )); then
+      note "'${cidr}' is not an IPv4 network: skipped (IPv6 not checked)."; continue
+    fi
+    bits="${BASH_REMATCH[6]:-32}"; addr="$(ip2n "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.${BASH_REMATCH[4]}")"
+    mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF )); net=$(( addr & mask )); bc=$(( net | (~mask & 0xFFFFFFFF) ))
+    # first and last usable address (whole network when it has no host part)
+    if (( bits >= 31 )); then lo=${net}; hi=${bc}; else lo=$(( net + 1 )); hi=$(( bc - 1 )); fi
+    a1="$(n2ip ${lo})"; a2="$(n2ip ${hi})"
+    if allowed "${a1}" && allowed "${a2}"; then pass "Agents on ${cidr} are allowed (checked ${a1} and ${a2})"
+    else fail "Agents on ${cidr} are NOT (fully) allowed by ${CACLS[*]}: their browser-phone calls drop right after Answer." \
+              "Add <node type=\"allow\" cidr=\"${cidr}\"/> to the list '${CACLS[0]}' in autoload_configs/acl.conf.xml (or the file that list comes from), then: fs_cli -x reloadacl (no call drops). Only if you point apply-candidate-acl at a different list: fs_cli -x 'sofia profile ${PROFILE} restart' in a quiet moment."; fi
   done
 fi
 
 # ── 7. RTP ports ─────────────────────────────────────────────────────────────
 head_ "Media ports (RTP)"
 SW="$(fs_var conf_dir)/autoload_configs/switch.conf.xml"
-RS="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /name="rtp-start-port"\s+value="([^"]*)"/' "${SW}" 2>/dev/null)"
-RE="$(perl -0777 -ne 's/<!--.*?-->//gs; print $1 if /name="rtp-end-port"\s+value="([^"]*)"/' "${SW}" 2>/dev/null)"
-pass "RTP range ${RS:-16384}-${RE:-32768}/udp (${RS:+set in switch.conf}${RS:-FreeSWITCH default})"
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+RS="$(xml_param "${SW}" rtp-start-port)"; RE="$(xml_param "${SW}" rtp-end-port)"
+if [[ -n "${RS}${RE}" ]]; then WHERE="set in switch.conf"; else WHERE="FreeSWITCH default"; fi
+pass "RTP range ${RS:-16384}-${RE:-32768}/udp (${WHERE})"
+if command -v ufw >/dev/null 2>&1 && [[ $(id -u) -ne 0 ]]; then
+  note "Run with sudo to check the ufw firewall. Make sure UDP ${RS:-16384}-${RE:-32768} is open between agents and this server."
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   ufw status 2>/dev/null | grep -qE "${RS:-16384}:${RE:-32768}/udp" && pass "Firewall (ufw) opens the RTP range" \
     || fail "Firewall (ufw) is on but does not show the RTP range open — no audio." "sudo ufw allow ${RS:-16384}:${RE:-32768}/udp"
 else
@@ -245,16 +283,16 @@ if [[ -n "${FSPID}" && -r "/proc/${FSPID}/environ" ]]; then
     pass "FS_INTERNAL_KEY is in the FreeSWITCH environment (ENS/ERS scripts can report back)"
   else
     fail "FS_INTERNAL_KEY is not in the FreeSWITCH process environment${VARSNOTE}: ENS blasts and ERS calls cannot report back." \
-         "Add FS_INTERNAL_KEY=<the INTERNAL_API_KEY value> to the FreeSWITCH service (systemctl edit freeswitch, [Service] Environment=...), then restart FreeSWITCH in a quiet moment."
+         "Put FS_INTERNAL_KEY=<the INTERNAL_API_KEY value> in a root-only file (e.g. /etc/freeswitch.env, chmod 600), add 'EnvironmentFile=/etc/freeswitch.env' under [Service] with: systemctl edit freeswitch, then restart FreeSWITCH in a quiet moment. (Do not use Environment=: it is readable by every user.)"
   fi
 else
   note "Cannot read the FreeSWITCH environment (run with sudo): FS_INTERNAL_KEY for the ENS/ERS scripts not checked (vars.xml: ${INVARS})."
 fi
-API="$(fsx 'global_getvar ENRS_API_URL')"
+API="$(fsx 'global_getvar ENRS_API_URL')"; API_SHOW="$(echo "${API}" | sed -E 's#^([a-z]+://)([^/@]*@)?([^/]*).*#\1\3#')"
 if [[ "${API}" == http* ]]; then
   code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${API%/}/api/health" 2>/dev/null)"
-  [[ "${code}" == 200 ]] && pass "FreeSWITCH can reach ENRS at ${API} (health 200)" \
-    || fail "FreeSWITCH cannot reach ENRS at ${API} (health: ${code:-no answer})." "Check ENRS_API_URL in vars.xml and that enrs-backend is up (docker compose ps)."
+  [[ "${code}" == 200 ]] && pass "FreeSWITCH can reach ENRS at ${API_SHOW} (health 200)" \
+    || fail "FreeSWITCH cannot reach ENRS at ${API_SHOW} (health: ${code:-no answer})." "Check ENRS_API_URL in vars.xml and that enrs-backend is up (docker compose ps)."
 else
   note "ENRS_API_URL is not set in FreeSWITCH." "Run: sudo bash scripts/prepare-freeswitch.sh"
 fi
