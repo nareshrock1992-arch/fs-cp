@@ -28,8 +28,8 @@ export MSYS_NO_PATHCONV=1
 FROM="" TO="" KEEP=no
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --from) FROM="${2:-}"; shift 2 ;;
-    --to)   TO="${2:-}"; shift 2 ;;
+    --from|--to) [[ $# -ge 2 ]] || { echo "$1 needs a release folder"; exit 2; }
+                 if [[ "$1" == --from ]]; then FROM="$2"; else TO="$2"; fi; shift 2 ;;
     --keep) KEEP=yes; shift ;;
     -h|--help) sed -n 2,26p "$0"; exit 0 ;;
     *) echo "unknown option $1"; exit 2 ;;
@@ -49,7 +49,8 @@ P=0; F=0
 pass() { echo "PASS  $*"; P=$((P+1)); }
 fail() { echo "FAIL  $*"; F=$((F+1)); }
 health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null; }
-wait_h() { local i; for i in $(seq 1 60); do [[ "$(health "$1")" == healthy ]] && return 0; sleep 5; done; return 1; }
+running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
+wait_h() { local i; for i in $(seq 1 60); do running "$1" && [[ "$(health "$1")" == healthy ]] && return 0; sleep 5; done; return 1; }
 psqlc() { docker exec upg-postgres psql -U postgres -tAc "$2" -d "$1" 2>&1; }
 SVCS="postgres redis piper enrs-data-init cc-backend enrs-backend"
 declare -A IMG=([CC_BACKEND_IMAGE]=cc-backend [CC_FRONTEND_IMAGE]=cc-frontend [AGENT_IMAGE]=agent-desktop
@@ -62,10 +63,10 @@ cleanup() {
   docker run --rm -v /var:/v alpine rm -rf /v/omni-upg >/dev/null 2>&1
   rm -rf "${W}"
 }
-trap cleanup EXIT
-
 echo "Upgrade test: ${TAG_A} ($(basename "${FROM}")) -> ${TAG_B} ($(basename "${TO}"))"
-docker ps -a --format '{{.Names}}' | grep -q '^upg-' && die "containers named upg-* exist (an earlier run?). Remove them: docker compose -p upgtest down -v"
+# Checked before the cleanup trap is set, so a kept earlier run (--keep) is never wiped by this one.
+docker ps -a --format '{{.Names}}' | grep -q '^upg-' && { rm -rf "${W}"; die "containers named upg-* exist (an earlier run?). Remove them: docker compose -p upgtest down -v"; }
+trap cleanup EXIT
 
 # ── images ───────────────────────────────────────────────────────────────────
 for rel in "${FROM}:${TAG_A}" "${TO}:${TAG_B}"; do
@@ -102,6 +103,8 @@ make_env() { # $1 = template, $2 = image tag
       k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
       if [[ -n "${IMG[${k}]:-}" ]]; then v="omni/${IMG[${k}]}:$2"
       elif [[ "${k}" == COMPOSE_PROJECT_NAME ]]; then v=upgtest
+      elif [[ "${k}" == FS_ESL_HOST ]]; then v=127.0.0.1   # never the real FreeSWITCH on this host
+      elif [[ "${k}" == FS_ESL_PORT ]]; then v=1
       elif [[ "${k}" == FS_PIPER_MODEL_DIR ]]; then v="${B}/piper/models"
       elif [[ "${k}" == FS_BASE_DIR ]]; then v="${B}"
       elif [[ "${k}" =~ ^FS_(CONF|DIALPLAN|DIRECTORY|SIP_PROFILE)_DIR$ ]]; then
@@ -124,6 +127,10 @@ cp -r "${FROM}/deploy/." "${W}/old/"; cp -r "${TO}/deploy/." "${W}/new/"
 rm -f "${W}/old/.env" "${W}/new/.env"; rm -rf "${W}/new/backups/postgres/auto"
 make_env "${FROM}/deploy/.env.example" "${TAG_A}" > "${W}/old/.env"; chmod 600 "${W}/old/.env"
 grep -q '^INITIAL_ADMIN_PASSWORD=' "${W}/old/.env" || printf 'INITIAL_ADMIN_EMAIL=upg-admin@example.test\nINITIAL_ADMIN_PASSWORD=Upg%s!x9\nCC_INITIAL_ADMIN_USERNAME=upgadmin\nCC_INITIAL_ADMIN_PASSWORD=Upg%s!x9\n' "$(rnd 8)" "$(rnd 8)" >> "${W}/old/.env"
+# Safety: every FreeSWITCH folder must point into the fake tree, and ESL away from the real FreeSWITCH.
+bad="$(grep -E '^FS_[A-Z_]*_DIR=.' "${W}/old/.env" | grep -vE "^FS_[A-Z_]*_DIR=${B}(/|$)" | cut -d= -f1 | tr '\n' ' ')"
+[[ -z "${bad}" ]] || die "these folders would point outside ${B}: ${bad}(template changed? update make_env)"
+grep -qE '^FS_ESL_HOST=127\.0\.0\.1$' "${W}/old/.env" || die "FS_ESL_HOST was not redirected away from the real FreeSWITCH"
 sed -E "s#^([A-Z_]+_IMAGE)=omni/([a-z-]+):${TAG_A}\$#\\1=omni/\\2:${TAG_B}#" "${W}/old/.env" > "${W}/new/.env"; chmod 600 "${W}/new/.env"
 cat > "${W}/override.yml" <<'EOF'
 name: upgtest
@@ -150,8 +157,10 @@ services:
     ports: !override ["127.0.0.1:15002:5000"]
 EOF
 cp "${W}/override.yml" "${W}/old/"; cp "${W}/override.yml" "${W}/new/"
+grep -q '^  db-backup:' "${W}/old/docker-compose.yml" && printf '  db-backup: { container_name: upg-db-backup }\n' >> "${W}/old/override.yml"
 grep -q '^  db-backup:' "${W}/new/docker-compose.yml" && { printf '  db-backup: { container_name: upg-db-backup }\n' >> "${W}/new/override.yml"; HASBACKUP=yes; } || HASBACKUP=no
 dc() { docker compose -f docker-compose.yml -f override.yml "$@"; }
+img_is() { local c="$1" t="$2" i; i="$(docker inspect -f '{{.Config.Image}}' "upg-${c}" 2>/dev/null)"; [[ "${i}" == *":${t}" ]] && pass "upg-${c} runs ${t}" || fail "upg-${c} runs '${i:-nothing}', expected tag ${t}"; }
 mig() { psqlc "$1" "SELECT count(*) FROM schema_migrations" | grep -E '^[0-9]+$' || echo "?"; }
 DBCC="$(grep -E '^CC_DB_NAME=' "${W}/old/.env" | cut -d= -f2 | sed 's/[[:space:]].*//')"; DBCC="${DBCC:-fs_cc}"
 DBEN="$(grep -E '^ENRS_DB_NAME=' "${W}/old/.env" | cut -d= -f2 | sed 's/[[:space:]].*//')"; DBEN="${DBEN:-fs_enrs}"
@@ -167,13 +176,15 @@ psqlc "${DBCC}" "INSERT INTO queues (name, display_name) VALUES ('UpgKeep','Upgr
 # ── T2 ───────────────────────────────────────────────────────────────────────
 echo "== T2 release ${TAG_B} with the same .env"
 cd "${W}/new" || exit 2
-dc up -d --no-build ${SVCS} >/dev/null 2>&1
+dc up -d --no-build ${SVCS} >"${W}/up-new.log" 2>&1 || { fail "starting ${TAG_B} failed"; tail -5 "${W}/up-new.log" | sed 's/^/   /'; }
+for c in cc-backend enrs-backend; do img_is "${c}" "${TAG_B}"; done
 for c in cc-backend enrs-backend; do wait_h "upg-${c}" && pass "${TAG_B} ${c} healthy" || { fail "${TAG_B} ${c} $(health "upg-${c}")"; docker logs --tail 30 "upg-${c}" 2>&1 | sed 's/^/   /'; }; done
 for c in cc-backend enrs-backend; do n="$(docker inspect -f '{{.RestartCount}}' "upg-${c}" 2>/dev/null)"; [[ "${n}" == 0 ]] && pass "${c} 0 restarts" || fail "${c} restarts=${n}"; done
 M2CC="$(mig "${DBCC}")"; M2EN="$(mig "${DBEN}")"; echo "   database updates applied: ${DBCC}=${M2CC} ${DBEN}=${M2EN}"
 [[ "${M2CC}" =~ ^[0-9]+$ && "${M1CC}" =~ ^[0-9]+$ && ${M2CC} -ge ${M1CC} ]] && pass "${DBCC} updates kept/added (${M1CC} -> ${M2CC})" || fail "${DBCC} updates ${M1CC} -> ${M2CC}"
 [[ "${M2EN}" =~ ^[0-9]+$ && "${M1EN}" =~ ^[0-9]+$ && ${M2EN} -ge ${M1EN} ]] && pass "${DBEN} updates kept/added (${M1EN} -> ${M2EN})" || fail "${DBEN} updates ${M1EN} -> ${M2EN}"
 [[ "$(psqlc "${DBCC}" "SELECT count(*) FROM queues WHERE name='UpgKeep'")" == 1 ]] && pass "test queue still there" || fail "test queue lost"
+psqlc "${DBCC}" "INSERT INTO queues (name, display_name) VALUES ('UpgPost','Made after upgrade')" | grep -q INSERT || fail "could not save the after-upgrade marker"
 docker exec upg-cc-backend wget -qO- -T 5 http://piper:5000/health >/dev/null 2>&1 && pass "cc-backend reaches the voice service" || echo "   (cc-backend -> piper not checked: not reachable or not used by ${TAG_B})"
 
 # ── T3 rollback ──────────────────────────────────────────────────────────────
@@ -187,12 +198,19 @@ if [[ "${HASBACKUP}" == yes ]]; then
     for pair in "${DBCC}:${CCU}:${fcc}" "${DBEN}:${ENU}:${fen}"; do
       db="${pair%%:*}"; rest="${pair#*:}"; user="${rest%%:*}"; file="${rest#*:}"
       dc exec -T postgres psql -U postgres -q -c "DROP DATABASE ${db} WITH (FORCE);" -c "CREATE DATABASE ${db} OWNER ${user};" >/dev/null 2>&1
-      dc exec -T postgres pg_restore -U postgres -d "${db}" --no-owner --role="${user}" < "${file}" >/dev/null 2>&1
+      dc exec -T postgres pg_restore -U postgres -d "${db}" --no-owner --role="${user}" < "${file}" >"${W}/restore-${db}.log" 2>&1
+      # BACKUP_GUIDE: the only expected errors are the two default-privilege lines (set again just below).
+      other="$(grep -E '^pg_restore: error' "${W}/restore-${db}.log" | grep -vc 'permission denied to change default privileges')"
+      [[ "${other}" == 0 ]] && pass "${db} restored (only the 2 expected default-privilege notes)" \
+        || { fail "restore of ${db}: ${other} unexpected error(s)"; grep -E '^pg_restore: error' "${W}/restore-${db}.log" | head -3 | sed 's/^/   /'; }
       dc exec -T postgres psql -U postgres -q -d "${db}" -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO ${user}; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO ${user};" >/dev/null 2>&1
     done
     [[ "$(mig "${DBCC}")" == "${M1CC}" ]] && pass "restored ${DBCC} is the pre-upgrade state (${M1CC} updates)" || fail "restored ${DBCC} has $(mig "${DBCC}") updates, expected ${M1CC}"
+    [[ "$(mig "${DBEN}")" == "${M1EN}" ]] && pass "restored ${DBEN} is the pre-upgrade state (${M1EN} updates)" || fail "restored ${DBEN} has $(mig "${DBEN}") updates, expected ${M1EN}"
+    [[ "$(psqlc "${DBCC}" "SELECT count(*) FROM queues WHERE name='UpgPost'")" == 0 ]] && pass "data made after the upgrade is gone (real restore)" || fail "after-upgrade marker still there: the restore did not replace the data"
     cd "${W}/old" || exit 2
-    dc up -d --no-build ${SVCS} >/dev/null 2>&1
+    dc up -d --no-build ${SVCS} >"${W}/up-old.log" 2>&1 || { fail "starting ${TAG_A} again failed"; tail -5 "${W}/up-old.log" | sed 's/^/   /'; }
+    for c in cc-backend enrs-backend; do img_is "${c}" "${TAG_A}"; done
     for c in cc-backend enrs-backend; do wait_h "upg-${c}" && pass "${TAG_A} ${c} healthy again on the restored data" || fail "rollback ${c} $(health "upg-${c}")"; done
     [[ "$(psqlc "${DBCC}" "SELECT count(*) FROM queues WHERE name='UpgKeep'")" == 1 ]] && pass "test queue present after rollback" || fail "test queue missing after rollback"
   else
