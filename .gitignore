@@ -51,3 +51,6 @@ npm-debug.log*
 # Release / audit artifacts (generated build output — never commit)
 release/
 fs-cp-final-audit.html
+
+# Customer release folders (images, hundreds of MB) — kept outside git
+/releases/
