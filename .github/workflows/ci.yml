@@ -1,0 +1,57 @@
+name: CI
+
+# Deployment checks on every pull request and on main (OPS-9).
+# fs-cp holds deployment files only; the application code is tested in fs-cc / fs-enrs.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No Windows line endings in scripts and config
+        # A CRLF entrypoint made the first 1.5.0 images unable to start ("/bin/sh\r").
+        run: |
+          set +e
+          bad=$(git grep -lI -e $'\r' -- '*.sh' '*.yml' '*.yaml' '*.lua' '*.conf' '*Dockerfile' 'deploy/**')
+          rc=$?
+          set -e
+          [ "$rc" -le 1 ] || { echo "git grep failed ($rc)"; exit 1; }
+          if [ -n "$bad" ]; then echo "Files with CRLF:"; echo "$bad"; exit 1; fi
+          echo "all LF"
+
+      - name: Shell syntax
+        run: |
+          n=0
+          while IFS= read -r -d '' f; do bash -n "$f" || { echo "syntax error: $f"; n=$((n+1)); }; done \
+            < <(git ls-files -z -- '*.sh')
+          [ "$n" -eq 0 ]
+
+      - name: docker compose file is valid with the template .env
+        working-directory: deploy
+        run: docker compose --env-file .env.example config -q
+
+      - name: Script self-tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq netcat-openbsd >/dev/null
+          docker pull -q redis:7-alpine   # compose-parity.test.sh never pulls by itself
+          rc=0
+          for t in deploy/scripts/tests/*.test.sh; do
+            echo "::group::$t"
+            bash "$t" || { echo "FAILED: $t"; rc=1; }
+            echo "::endgroup::"
+          done
+          exit $rc
