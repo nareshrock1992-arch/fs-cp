@@ -18,10 +18,18 @@ function cell(v) {
   return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 }
 
-/** CSV text for CDR rows (header + one line per row). */
-export function buildCdrCsv(rows) {
-  const body = rows.map((r) => CDR_COLS.map((c) => cell(r[c])).join(',')).join('\n');
-  return `${CDR_COLS.join(',')}\n${body}`;
+/**
+ * CSV text for CDR rows (header + one line per row).
+ * @param {object[]} rows
+ * @param {{key:string,name:string}[]} [cats] call-reason categories: one extra column each (row.tags[key]).
+ */
+export function buildCdrCsv(rows, cats = []) {
+  const head = [...CDR_COLS, ...cats.map((c) => cell(c.name || c.key))];
+  const body = rows.map((r) => [
+    ...CDR_COLS.map((c) => cell(r[c])),
+    ...cats.map((c) => cell(r.tags?.[c.key])),
+  ].join(',')).join('\n');
+  return `${head.join(',')}\n${body}`;
 }
 
 /**

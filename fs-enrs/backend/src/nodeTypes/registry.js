@@ -21,7 +21,7 @@
  * ── configSchema field shape ──────────────────────────────────────────────
  *   key:        node property name (matches the graph JSON + Zod schema)
  *   label:      form field label
- *   fieldType:  'text' | 'textarea' | 'number' | 'select' | 'node_ref' |
+ *   fieldType:  'text' | 'textarea' | 'number' | 'select' | 'node_ref' | 'schedule_ref' |
  *               'audio_url' | 'branches_map' | 'mono_text'
  *   required:   boolean (informational — Zod schema is still authoritative)
  *   hint:       optional helper text shown under the field
@@ -309,6 +309,25 @@ end`,
       },
     ],
     luaHandler: `
+-- Business reporting (optional). node.report_tags is added by the flow lookup ONLY for a
+-- Menu with a "Report this choice as" category; it maps a key to
+-- { k = <category key>, label, digit, category, menu }. Values are plain data decoded
+-- from JSON, never Lua source. Called after a valid choice, before following the branch;
+-- does nothing for nodes without report_tags. Never changes routing or throws.
+local function report_choice(s, node, digits)
+  local tags = node.report_tags
+  if type(tags) ~= "table" or not digits then return end
+  local t = tags[digits]
+  if type(t) ~= "table" or type(t.k) ~= "string" or t.k == "" or type(t.label) ~= "string" or t.label == "" then return end
+  if not (node.branches and node.branches[digits]) then return end
+  pcall(function()
+    set_var(s, "cx_tag_" .. t.k, t.label)
+    set_var(s, "cx_digit_" .. t.k, tostring(t.digit or digits))
+    set_var(s, "cx_tagname_" .. t.k, tostring(t.category or ""))
+    set_var(s, "cx_tagmenu_" .. t.k, tostring(t.menu or ""))
+  end)
+end
+
 local function exec_gather(s, node)
   local br = node.branches or {}
 
@@ -360,6 +379,7 @@ local function exec_gather(s, node)
       return br["timeout"] or br["_default"]
     end
     -- Input received: match exact branch, then _default (catch-all), then invalid.
+    report_choice(s, node, digits)
     return br[digits] or br["_default"] or br["invalid"]
   end
 
@@ -432,6 +452,7 @@ local function exec_gather(s, node)
     end
     local target = br[d] or br["_default"]
     if target then
+      report_choice(s, node, d)
       freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=VALID\\n")
       return target
     end
@@ -513,6 +534,7 @@ local function exec_gather(s, node)
       -- Complete, well-formed entry: VALID if it maps to a branch/_default.
       local target = br[d] or br["_default"]
       if target then
+        report_choice(s, node, d)
         freeswitch.consoleLog("INFO", "[ivr_executor] gather: var=" .. var .. " attempt=" .. attempt .. "/" .. max_att .. " reason=VALID\\n")
         return target
       end
@@ -686,6 +708,91 @@ local function exec_condition(s, node)
   end
 
   return ok and node.true_node or node.false_node
+end`,
+    apiEndpoint: null,
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Check opening hours (M4c). Routes by a contact-center (fs-cc) business-hours
+  // schedule. At call time it reads the per-schedule hours file fs-cc writes
+  // (<hours dir>/schedules/<id>.hrs) through fs-cc's own Lua helper cc_hours.lua,
+  // loaded once per call as a library — no network call during the call, works
+  // when either backend is down. Branch keys are stable persisted ids.
+  // Routing: holiday unset → closed; cant_check unset → open (fail open).
+  // ═══════════════════════════════════════════════════════════════════════════
+  {
+    type: 'business_hours',
+    label: 'Check opening hours',
+    icon: '🕘',
+    bg: '#1e2a3b', border: '#3a5a8a', color: '#bfdbfe',
+    category: 'Logic',
+    description: 'Route by the opening hours and holidays of a contact-center schedule',
+    footnote: 'Holiday not connected: holiday callers take the Closed exit. Can\'t check not connected: the Open exit is used when the hours cannot be read.',
+    ports: 'branches',
+    // Fixed, complete outcome set — exec_business_hours routes on exactly these keys.
+    branchKeys: ['open', 'closed', 'holiday', 'cant_check'],
+    portLabels: { open: 'Open', closed: 'Closed', holiday: 'Holiday', cant_check: "Can't check" },
+    configSchema: [
+      { key: 'schedule_id', label: 'Opening hours', fieldType: 'schedule_ref', required: true,
+        hint: 'A schedule from the contact center Business hours page. Its time zone and holidays are used.' },
+      { key: 'branches', label: 'Exits', fieldType: 'branches_map',
+        hint: 'Open, Closed, Holiday and Can\'t check. Holiday is optional (uses Closed). Can\'t check is used when the hours cannot be read; if it is not connected, Open is used.' },
+    ],
+    luaHandler: `
+-- business_hours: fs-cc's cc_hours.lua is loaded once per call (mod_lua gives each
+-- call a fresh Lua state). nil = not tried yet, true = loaded, false = unavailable.
+local _bh_lib = nil
+local function bh_global(name)
+  local v = _api:execute("global_getvar", name) or ""
+  if v == "_undef_" then v = "" end
+  return v
+end
+local function bh_load_lib()
+  if _bh_lib ~= nil then return _bh_lib end
+  _bh_lib = false
+  local dir = bh_global("script_dir")
+  if dir == "" then return false end
+  CC_HOURS_AS_LIBRARY = true   -- cc_hours.lua must not run its queue main()
+  local ok = pcall(dofile, dir .. "/cc_hours.lua")
+  if ok and type(cc_hours_decide) == "function" and type(cc_hours_dirs) == "function" then
+    _bh_lib = true
+  end
+  return _bh_lib
+end
+-- Returns state ("open"|"closed"|"holiday"|"cant_check"), reason, schedule id text.
+local function bh_check(node)
+  local id = tonumber(node.schedule_id or "")
+  if id == nil or id < 1 or id > 2147483647 or id ~= math.floor(id) then
+    return "cant_check", "bad_schedule_id", "?"
+  end
+  local sid = string.format("%d", id)   -- digits only: safe in a file path
+  if not bh_load_lib() then return "cant_check", "no_library", sid end
+  local name = "/schedules/" .. sid .. ".hrs"
+  local text = nil
+  for _, d in ipairs(cc_hours_dirs(bh_global("cc_hours_dir"), bh_global("storage_dir"))) do
+    local f = io.open(d .. name, "rb")
+    if f then text = f:read(262144); f:close(); break end
+  end
+  if text == nil then return "cant_check", "no_file", sid end
+  local r = cc_hours_decide(text, os.time())
+  local st = r and r.decision
+  if st == "open" or st == "closed" or st == "holiday" then return st, tostring(r.reason), sid end
+  return "cant_check", tostring(r and r.reason or "failopen"), sid
+end
+local function exec_business_hours(s, node)
+  local br = node.branches or {}
+  local ok, state, reason, sid = pcall(bh_check, node)
+  if not ok then
+    reason = "error " .. (tostring(state):gsub("[\\r\\n]", " "))
+    state, sid = "cant_check", "?"
+  end
+  local key, target = state, br[state]
+  if state == "holiday" and not target then key, target = "closed", br["closed"] end
+  if state == "cant_check" and not target then key, target = "open", br["open"] end
+  -- One line per check; never the caller's number.
+  freeswitch.consoleLog("INFO", "[ivr_executor] business_hours schedule=" .. tostring(sid)
+    .. " result=" .. state .. " reason=" .. tostring(reason) .. " exit=" .. key .. "\\n")
+  return target
 end`,
     apiEndpoint: null,
   },
@@ -1307,22 +1414,25 @@ end`,
     footnote: 'Decision node only — it does NOT transfer. Wire ELIGIBLE to a Transfer node. Eligibility is a point-in-time snapshot (no agent is reserved) and fails closed to CHECK_ERROR on any check failure.',
     ports: 'branches',
     // Fixed, complete outcome set — exec routes on exactly these keys.
-    branchKeys: ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR'],
+    branchKeys: ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'QUEUE_FULL', 'CHECK_ERROR'],
     summaryTemplate: 'Queue ${queue}',
     // Display-only labels (business-facing). Branch KEYS above are the stable,
     // persisted outcome IDs and must never change — only these labels do.
     portLabels: {
       ELIGIBLE: 'Agent available', NO_MEMBERS: 'No agents assigned', NO_AGENTS_LOGGED_IN: 'All agents logged out',
       ALL_AGENTS_PAUSED: 'All agents on break', NO_AVAILABLE_AGENTS: 'Agents busy / unavailable',
-      QUEUE_NOT_FOUND: 'Queue not configured', CHECK_ERROR: 'Check failed (route safely)',
+      QUEUE_NOT_FOUND: 'Queue not configured', QUEUE_FULL: 'Queue full (too many waiting)',
+      CHECK_ERROR: 'Check failed (route safely)',
     },
     configSchema: [
       { key: 'queue', label: 'Queue name', fieldType: 'mono_text', required: true, placeholder: 'SAPAPPS@YASREF',
         hint: 'Exact SIPCommunication queue name (e.g. SAPAPPS@YASREF). Supports ${var}.' },
       { key: 'timeout_seconds', label: 'Timeout (seconds)', fieldType: 'number', min: 1, max: 15,
         hint: 'Max wait for the eligibility check. On timeout the node routes CHECK_ERROR (fail closed). Default 5.' },
+      { key: 'max_waiting', label: 'Queue full at (callers waiting)', fieldType: 'number', min: 0, max: 1000,
+        hint: 'Optional. When this many callers (or more) are already waiting in the queue, the node routes "Queue full (too many waiting)" instead of entering. 0 or empty = no limit. If the waiting count cannot be read, the limit is skipped and the other outcomes still apply.' },
       { key: 'branches', label: 'Branches (outcome → target node)', fieldType: 'branches_map', required: true,
-        hint: 'Route each outcome to a node. "Agent available" (ELIGIBLE) should normally go to a Transfer node that enters the queue. The other outcomes — No agents assigned, All agents logged out, All agents on break, Agents busy / unavailable, Queue not configured, Check failed — can go to an announcement, overflow, voicemail, or another queue. Any outcome you leave unwired falls through to _default, so wire _default to a safe fallback (e.g. an announcement or voicemail) rather than leaving it empty. NOTE: eligibility is a point-in-time snapshot — it does not reserve an agent or guarantee the transfer is answered; a failed check routes CHECK_ERROR and never Agent available.' },
+        hint: 'Route each outcome to a node. "Agent available" (ELIGIBLE) should normally go to a Transfer node that enters the queue. The other outcomes — No agents assigned, All agents logged out, All agents on break, Agents busy / unavailable, Queue not configured, Queue full (too many waiting), Check failed — can go to an announcement, overflow, voicemail, or another queue. Any outcome you leave unwired falls through to _default, so wire _default to a safe fallback (e.g. an announcement or voicemail) rather than leaving it empty. NOTE: eligibility is a point-in-time snapshot — it does not reserve an agent or guarantee the transfer is answered; a failed check routes CHECK_ERROR and never Agent available.' },
     ],
     luaHandler: `
 -- Queue Eligibility — point-in-time snapshot (NOT a guarantee; no agent is
@@ -1340,7 +1450,12 @@ local function exec_queue_eligibility(s, node)
   local tmo = tonumber(node.timeout_seconds) or 5
   if tmo < 1 then tmo = 1 end
   if tmo > 15 then tmo = 15 end
-  local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, tmo + 2)
+  local max_waiting = math.floor(tonumber(node.max_waiting) or 0)
+  if max_waiting < 0 then max_waiting = 0 end
+  if max_waiting > 1000 then max_waiting = 1000 end
+  local req = { queue = queue }
+  if max_waiting > 0 then req.max_waiting = max_waiting end
+  local resp = internal_post_t("/ivr/queue-eligibility", req, tmo + 2)
   if resp == nil or resp.reason == nil then
     freeswitch.consoleLog("ERR", "[ivr_executor] queue_eligibility: no/invalid response — fail closed\\n")
     return br["CHECK_ERROR"] or br["_default"]
@@ -1349,6 +1464,10 @@ local function exec_queue_eligibility(s, node)
   s:setVariable("queue_elig_reason",    tostring(resp.reason))
   s:setVariable("queue_elig_available", tostring(resp.available or 0))
   s:setVariable("queue_elig_members",   tostring(resp.members or 0))
+  if max_waiting > 0 then
+    -- "" when the waiting count could not be read (limit skipped).
+    s:setVariable("queue_elig_waiting", resp.waiting ~= nil and tostring(resp.waiting) or "")
+  end
   freeswitch.consoleLog("INFO",
     "[ivr_executor] queue_eligibility queue=" .. queue .. " reason=" .. tostring(resp.reason)
     .. " available=" .. tostring(resp.available or 0) .. "\\n")
@@ -1406,6 +1525,11 @@ end`,
       { key: 'policy_queue_not_found', label: 'When the queue does not exist (misconfigured)', fieldType: 'select', section: 'Business policy',
         options: [{ value: 'error', label: 'Treat as a configuration error (CHECK_ERROR)' }, { value: 'overflow', label: 'Go to overflow now' }],
         hint: 'The configured queue name is not found. Default: configuration error. (Waiting is not offered.)' },
+      { key: 'max_waiting', label: 'Queue full at (callers waiting)', fieldType: 'number', min: 0, max: 1000, section: 'Business policy',
+        hint: 'Optional. When this many callers (or more) are already waiting in the queue, apply the "queue full" policy below. 0 or empty = no limit.' },
+      { key: 'policy_queue_full', label: 'When the queue is full', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'overflow', label: 'Go to overflow now' }, { value: 'wait', label: 'Keep waiting (until a place frees up or deadline)' }],
+        hint: 'Only used when "Queue full at" is set. Default: Go to overflow now.' },
       // ── Hold & announcements ──
       { key: 'hold_source_type', label: 'Hold audio source', fieldType: 'select', section: 'Hold & announcements',
         options: [{ value: 'none', label: 'None (silence)' }, { value: 'audio', label: 'Audio File' }, { value: 'tts', label: 'Text to Speech' }],
@@ -1443,6 +1567,11 @@ local function exec_queue_wait(s, node)
   if chk_tmo < 1 then chk_tmo = 1 end
   if chk_tmo > 15 then chk_tmo = 15 end
   local ann_every = tonumber(node.announcement_every_seconds) or 0
+  local max_waiting = math.floor(tonumber(node.max_waiting) or 0)
+  if max_waiting < 0 then max_waiting = 0 end
+  if max_waiting > 1000 then max_waiting = 1000 end
+  local req = { queue = queue }
+  if max_waiting > 0 then req.max_waiting = max_waiting end
 
   -- Deadline computed ONCE. os.time() (wall-clock seconds) is the elapsed-time
   -- source already used by the executor; 1s granularity is adequate here.
@@ -1452,7 +1581,7 @@ local function exec_queue_wait(s, node)
 
   while s:ready() and os.time() < deadline do
     -- 1) One eligibility snapshot (reuses the read-only endpoint; fail closed).
-    local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, chk_tmo + 2)
+    local resp = internal_post_t("/ivr/queue-eligibility", req, chk_tmo + 2)
     if resp == nil or resp.reason == nil then
       freeswitch.consoleLog("ERR", "[ivr_executor] queue_wait: eligibility check failed for queue=" .. queue .. " — CHECK_ERROR\\n")
       return br["CHECK_ERROR"] or br["_default"]
@@ -1488,6 +1617,10 @@ local function exec_queue_wait(s, node)
     elseif reason == "NO_AGENTS_LOGGED_IN"  then action = policy_pick(node.policy_no_agents_logged_in,  "wait",  "overflow", "wait")
     elseif reason == "NO_MEMBERS"           then action = policy_pick(node.policy_no_members,            "error", "overflow", "error")
     elseif reason == "QUEUE_NOT_FOUND"      then action = policy_pick(node.policy_queue_not_found,       "error", "overflow", "error")
+    elseif reason == "QUEUE_FULL"           then
+      -- Only reachable when max_waiting is set: an absent or invalid policy
+      -- means overflow (the admin set a limit, so honour it).
+      action = (node.policy_queue_full == "wait") and "wait" or "overflow"
     else                                         action = "error" end
     if action == "overflow" then
       s:setVariable("queue_wait_reason", reason .. ":OVERFLOW")

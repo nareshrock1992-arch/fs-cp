@@ -216,6 +216,16 @@ services:
       # creates the folder. Missing folder = admin page shows amber, calls go to the queue as before.
       CC_HOURS_DIR: ${CC_HOURS_DIR:-${FS_STORAGE_DIR}/cc-hours}
 
+      # Queue announcements typed as text (queue options, PR #14): cc-backend asks Piper to
+      # make the wav ahead of time into <CC_HOURS_DIR>/sounds. Container-network URL (Docker
+      # DNS), same dual-URL pattern as PIPER_BACKEND_URL. Empty = recorded sound files only.
+      PIPER_URL: ${CC_PIPER_URL-http://piper:5000}
+
+      # M4c internal API for fs-enrs (/internal/v1, header X-Internal-Key; not behind nginx).
+      # Empty = the internal API answers 503 and ENRS IVR "opening hours" steps fall back.
+      # Must equal the value enrs-backend gets below.
+      FSCC_INTERNAL_API_KEY: ${FSCC_INTERNAL_API_KEY:-}
+
       # First-boot admin bootstrap (used only if no admin user exists in the CC DB).
       # Leave unset after first deploy — the entrypoint exits immediately if one exists.
       CC_INITIAL_ADMIN_USERNAME: ${CC_INITIAL_ADMIN_USERNAME}
@@ -382,6 +392,11 @@ services:
       PIPER_TIMEOUT_MS: ${PIPER_TIMEOUT_MS:-30000}
       PIPER_SAMPLE_RATE: ${PIPER_SAMPLE_RATE:-8000}
       PIPER_MAX_CONCURRENT: ${PIPER_MAX_CONCURRENT:-2}
+
+      # M4c: IVR "opening hours" steps read schedules from fs-cc's internal API over the
+      # container network. Key empty = off (the step uses its fallback exit).
+      FSCC_BASE_URL: ${FSCC_BASE_URL-http://cc-backend:${CC_BACKEND_PORT}}
+      FSCC_INTERNAL_API_KEY: ${FSCC_INTERNAL_API_KEY:-}
 
     depends_on:
       postgres:

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hoursState, describeNextChange, formatRange, closureHours, usedByText, describeCheck } from '../hoursText.js';
+import { hoursState, describeNextChange, formatRange, closureHours, usedByText, describeCheck, scheduleInUseText } from '../hoursText.js';
 
 describe('hoursText', () => {
   it('names the state in the admin\'s words', () => {
@@ -56,5 +56,19 @@ describe('updatedAgo / phoneStatusLine (M4b)', () => {
     expect(phoneStatusLine({ enabled: true, ok: false, error: 'x' }, NOW)).toMatchObject({ tone: 'warn', detail: 'x' });
     expect(phoneStatusLine({ enabled: false }, NOW).tone).toBe('off');
     expect(phoneStatusLine(null, NOW).tone).toBe('off');
+  });
+});
+
+describe('scheduleInUseText (M4c)', () => {
+  it('names the IVRs and campaigns that use the schedule in plain words', () => {
+    expect(scheduleInUseText({ error: 'SCHEDULE_IN_USE', used_by: [
+      { app: 'enrs', kind: 'ivr', ref_name: 'Main menu' }, { app: 'enrs', kind: 'ivr', ref_name: 'Night line' },
+      { app: 'enrs', kind: 'ivr', ref_name: 'Main menu' }, { app: 'enrs', kind: 'ens', ref_name: 'Water outage' }] }))
+      .toBe("This schedule can't be deleted. Used by IVR: Main menu, Night line. Used by notification campaign: Water outage.");
+    expect(scheduleInUseText({ error: 'SCHEDULE_IN_USE', used_by: [] })).toBe("This schedule can't be deleted. It is still in use.");
+  });
+  it('null for any other answer (queue message, other errors)', () => {
+    expect(scheduleInUseText({ error: 'This schedule is used by a queue (sales).', used_by: { queues: ['sales'] } })).toBeNull();
+    expect(scheduleInUseText(undefined)).toBeNull();
   });
 });

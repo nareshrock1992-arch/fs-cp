@@ -25,6 +25,12 @@ import { CLOSED_MESSAGE_RE, evaluate, loadAllSchedules, SEARCH_DAYS } from './sc
 //   open=<from>-<to>                     (repeated; half-open [from, to))
 //   holiday=<from>-<to>                  (repeated)
 //   end=1                                (truncation guard)
+//
+// M4c — every schedule also gets `schedules/<schedule id>.hrs` (same format,
+// queue=schedule:<id>, action=message), whether a queue uses it or not. fs-enrs' IVR
+// step "Check opening hours" reads it through cc_hours.lua used as a library. Files of
+// deleted schedules are removed; the queue cleanup of the top folder never touches
+// the `schedules/` subfolder.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const FILE_VERSION = 1;
@@ -32,6 +38,7 @@ export const DEFAULT_MESSAGE = 'cc_closed_default.wav';
 export const MESSAGE_RE = CLOSED_MESSAGE_RE;
 export const DEBOUNCE_MS = 1000;
 export const REFRESH_EVERY_MS = 60 * 60 * 1000;
+export const SCHEDULES_SUBDIR = 'schedules';
 const DAY_MS = 86_400_000;
 
 // ── Timeline ─────────────────────────────────────────────────────────────────
@@ -103,6 +110,11 @@ export function queueFileName(queue) {
     s += /[A-Za-z0-9_.@-]/.test(c) ? c : '_';
   }
   return `${s}.hrs`;
+}
+
+/** File name of a schedule's own hours file inside SCHEDULES_SUBDIR (M4c). */
+export function scheduleFileName(id) {
+  return `${Number(id)}.hrs`;
 }
 
 const sec = (ms) => Math.floor(ms / 1000);
@@ -248,6 +260,13 @@ export function createHoursWriter({
           firstErr ??= err;
         }
       }
+      // M4c: one file per schedule in <dir>/schedules/ (for fs-enrs); stale ones removed.
+      try {
+        await writeScheduleFiles(dir, schedules, timelines, nowMs);
+      } catch (err) {
+        log.error?.(`[hours] could not write the schedule hours files: ${err.message}`);
+        firstErr ??= err;
+      }
       if (firstErr) throw firstErr;
       Object.assign(status, { ok: true, last_written_at: new Date(nowMs).toISOString(), files: written, error: null });
     } catch (err) {
@@ -255,6 +274,40 @@ export function createHoursWriter({
       Object.assign(status, { ok: false, error: msg });
       log.error?.(`[hours] ${msg}`);
     }
+  }
+
+  /** Write <dir>/schedules/<id>.hrs for every schedule; remove *.hrs of schedules that are gone. */
+  async function writeScheduleFiles(dir, schedules, timelines, nowMs) {
+    const sdir = path.join(dir, SCHEDULES_SUBDIR);
+    // Not recursive: a missing hours folder stays a plain "does not exist" error.
+    try { await fsp.mkdir(sdir, { mode: 0o755 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    const wanted = new Set();
+    let firstErr = null;
+    for (const schedule of schedules) {
+      const id = Number(schedule.id);
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const name = scheduleFileName(id);
+      wanted.add(name);
+      try {
+        if (!timelines.has(schedule.id)) timelines.set(schedule.id, buildTimeline(schedule, nowMs));
+        const text = renderQueueFile({ queueName: `schedule:${id}`, schedule, hours: { closed_action: 'message' },
+          nowMs, log, timeline: timelines.get(schedule.id) });
+        await writeAtomic(sdir, name, text);
+        await new Promise((resolve) => setImmediate(resolve));   // let requests run between files
+      } catch (err) {
+        log.error?.(`[hours] could not write the hours file for schedule ${id}: ${err.message}`);
+        firstErr ??= err;
+      }
+    }
+    const entries = await fsp.readdir(sdir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith('.hrs') || wanted.has(ent.name)) continue;
+      try { await fsp.unlink(path.join(sdir, ent.name)); } catch (err) {
+        log.error?.(`[hours] could not remove ${SCHEDULES_SUBDIR}/${ent.name}: ${err.message}`);
+        firstErr ??= err;
+      }
+    }
+    if (firstErr) throw firstErr;
   }
 
   /** Write all files now. One run at a time; calls during a run coalesce into one more run. */

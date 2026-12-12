@@ -2,16 +2,21 @@ import { query } from '../db/pool.js';
 import { cc } from '../services/eslService.js';
 import { writeAudit, staffActor } from '../services/auditService.js';
 import { requestRefresh } from '../services/hoursFileService.js';
+import { QUEUE_OPTIONS, validateQueueOptions } from '../services/queueOptions.js';
+import { requestOverflowRefresh } from '../services/overflowFileService.js';
+import { requestTtsSync } from '../services/ttsService.js';
 
 // Activity log (M2 follow-up): the queue settings an admin can change, in a fixed order.
 export const QUEUE_AUDIT_FIELDS = ['display_name', 'strategy', 'max_wait_time', 'max_queue_size',
   'agent_no_answer_status', 'sla_seconds', 'active'];
 const pickQueue = (row) => Object.fromEntries(QUEUE_AUDIT_FIELDS.map((k) => [k, row?.[k] ?? null]));
+// The FreeSWITCH queue options are recorded too when they change.
+const CHANGE_FIELDS = [...QUEUE_AUDIT_FIELDS, ...QUEUE_OPTIONS.map((o) => o.col)];
 
 /** Only the fields whose value changed; null when nothing changed. */
 export function queueChanges(before, after) {
   const oldV = {}, newV = {};
-  for (const k of QUEUE_AUDIT_FIELDS) {
+  for (const k of CHANGE_FIELDS) {
     if (JSON.stringify(before?.[k] ?? null) !== JSON.stringify(after?.[k] ?? null)) {
       oldV[k] = before?.[k] ?? null; newV[k] = after?.[k] ?? null;
     }
@@ -71,7 +76,7 @@ export function validateSlaSeconds(v) {
 
 export async function createQueue(req, res) {
   let { name, displayName, strategy = 'longest-idle-agent',
-        maxWaitTime = 300, maxQueueSize = 50, mohSound,
+        maxWaitTime = 300, maxQueueSize = 50,
         agentNoAnswerStatus = 'On Break', slaSeconds = 20 } = req.body;
 
   if (!name || !displayName) {
@@ -82,30 +87,34 @@ export async function createQueue(req, res) {
   if (!QUEUE_NO_ANSWER_STATUSES.includes(agentNoAnswerStatus)) {
     return res.status(400).json({ error: `agentNoAnswerStatus must be one of: ${QUEUE_NO_ANSWER_STATUSES.join(', ')}` });
   }
+  const opts = validateQueueOptions({ ...req.body, strategy });
+  if (opts.errors.length) return res.status(400).json({ error: opts.errors.join('; ') });
 
   // Normalize + sanitize queue name
   if (!name.includes('@')) name = `${name}@default`;
   name = name.replace(/[^a-zA-Z0-9_\-@.]/g, '');
 
+  // Options not given keep their column defaults (moh_sound: local_stream://moh).
+  const extraCols = Object.keys(opts.values);
+  const cols = ['name', 'display_name', 'strategy', 'max_wait_time', 'max_queue_size', 'agent_no_answer_status', 'sla_seconds', ...extraCols];
+  const vals = [name, displayName, strategy, maxWaitTime, maxQueueSize, agentNoAnswerStatus, Number(slaSeconds),
+    ...extraCols.map((c) => opts.values[c])];
   const { rows } = await query(
-    `INSERT INTO queues (name, display_name, strategy, max_wait_time, max_queue_size, moh_sound, agent_no_answer_status, sla_seconds)
-     VALUES ($1,$2,$3,$4,$5,COALESCE($6, 'local_stream://moh'),$7,$8) RETURNING *`,
-    [name, displayName, strategy, maxWaitTime, maxQueueSize, mohSound, agentNoAnswerStatus, Number(slaSeconds)]
+    `INSERT INTO queues (${cols.join(', ')})
+     VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')}) RETURNING *`,
+    vals
   );
 
   try {
+    // Loads the queue when callcenter.conf.xml already has it; otherwise "Apply to FreeSWITCH" does.
     await cc.queueAdd(name);
-    await cc.queueSetParam(name, 'strategy',      strategy);
-    await cc.queueSetParam(name, 'moh-sound',     rows[0].moh_sound);
-    await cc.queueSetParam(name, 'max-wait-time', maxWaitTime);
-    await cc.queueSetParam(name, 'agent-no-answer-status', agentNoAnswerStatus);
-    // max-queue-size is NOT settable via callcenter_config queue set (not a valid FS param)
   } catch (err) {
     console.error('[queues] FreeSWITCH sync failed on create:', err.message);
   }
 
   await writeAudit({ ...staffActor(req), action: 'QUEUE_CREATED', entityType: 'queue', entityId: name,
                      newValue: pickQueue(rows[0]) });
+  requestTtsSync();
   res.status(201).json(rows[0]);
 }
 
@@ -120,6 +129,14 @@ export async function updateQueue(req, res) {
   if (agentNoAnswerStatus !== undefined && !QUEUE_NO_ANSWER_STATUSES.includes(agentNoAnswerStatus)) {
     return res.status(400).json({ error: `agentNoAnswerStatus must be one of: ${QUEUE_NO_ANSWER_STATUSES.join(', ')}` });
   }
+  const opts = validateQueueOptions(req.body);
+  if (opts.errors.length) return res.status(400).json({ error: opts.errors.join('; ') });
+
+  // Options are set only when the body has them (null text = "not set").
+  const params = [queueName, displayName, strategy, maxWaitTime, maxQueueSize, active, agentNoAnswerStatus ?? null,
+    slaSeconds == null ? null : Number(slaSeconds)];
+  const optionSets = Object.entries(opts.values)
+    .map(([col, v]) => { params.push(v); return `,\n       ${col} = $${params.length}`; }).join('');
 
   // previous_values: the row as it was, read in the same statement (no extra round trip).
   const { rows } = await query(
@@ -131,19 +148,11 @@ export async function updateQueue(req, res) {
        max_queue_size = COALESCE($5, max_queue_size),
        active = COALESCE($6, active),
        agent_no_answer_status = COALESCE($7, agent_no_answer_status),
-       sla_seconds = COALESCE($8, sla_seconds)
+       sla_seconds = COALESCE($8, sla_seconds)${optionSets}
      WHERE name = $1 RETURNING queues.*, (SELECT row_to_json(prev) FROM prev) AS previous_values`,
-    [queueName, displayName, strategy, maxWaitTime, maxQueueSize, active, agentNoAnswerStatus ?? null, slaSeconds == null ? null : Number(slaSeconds)]
+    params
   );
   if (!rows[0]) return res.status(404).json({ error: 'Queue not found' });
-
-  try {
-    if (strategy)                  await cc.queueSetParam(queueName, 'strategy',      strategy);
-    if (maxWaitTime !== undefined) await cc.queueSetParam(queueName, 'max-wait-time', maxWaitTime);
-    if (agentNoAnswerStatus !== undefined) await cc.queueSetParam(queueName, 'agent-no-answer-status', agentNoAnswerStatus);
-  } catch (err) {
-    console.error('[queues] FreeSWITCH sync failed on update:', err.message);
-  }
 
   const { previous_values: before, ...updated } = rows[0];
   const changes = queueChanges(before, updated);
@@ -152,7 +161,9 @@ export async function updateQueue(req, res) {
                        oldValue: { display_name: before?.display_name ?? null, ...changes.oldValue },
                        newValue: { display_name: updated.display_name, ...changes.newValue } });
   }
-  requestRefresh();   // M4b: keep the phone system hours files current
+  requestRefresh();           // M4b: keep the phone system hours files current
+  requestOverflowRefresh();   // an inactive queue loses its overflow file
+  requestTtsSync();           // position announcement texts
   res.json(updated);
 }
 
@@ -168,6 +179,7 @@ export async function deleteQueue(req, res) {
     console.error('[queues] FreeSWITCH sync failed on delete:', err.message);
   }
   requestRefresh();   // M4b: a deleted queue loses its hours file
+  requestOverflowRefresh();
   res.status(204).end();
 }
 

@@ -247,6 +247,10 @@ Copy `.env.example` to `.env` and set the four starred values.
 | `FRONTEND_PORT` | `8000` | Docker host port |
 | `AGENT_DESKTOP_PORT` | `8080` | Docker host port |
 | `FS_CONF_PATH` | (empty) | Optional: write callcenter.conf.xml here |
+| `CC_HOURS_DIR` | (empty) | Folder shared with FreeSWITCH: hours files, queue overflow rules (`overflow/`), typed announcements (`sounds/`) |
+| `PIPER_URL` | (empty) | Optional: Piper TTS service from fs-enrs (e.g. `http://127.0.0.1:5000`) for typed queue announcements |
+| `PIPER_VOICE` | `en_US-lessac-medium` | Piper voice |
+| `PIPER_SAMPLE_RATE` | `8000` | Sample rate of the made wav files |
 
 **Dev-only** (`backend/.env`):
 ```

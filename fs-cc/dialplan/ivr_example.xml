@@ -54,6 +54,7 @@
     <action application="set"         data="ivr_option=1"/>
     <action application="playback"    data="ivr/connecting_support.wav"/>
     <action application="callcenter"  data="support@default"/>
+    <action application="lua"         data="cc_overflow.lua support@default"/>
   </condition>
 </extension>
 
@@ -67,6 +68,7 @@
     <action application="set"         data="ivr_option=2"/>
     <action application="playback"    data="ivr/connecting_sales.wav"/>
     <action application="callcenter"  data="sales@default"/>
+    <action application="lua"         data="cc_overflow.lua sales@default"/>
   </condition>
 </extension>
 
@@ -80,6 +82,7 @@
     <action application="set"         data="ivr_option=3"/>
     <action application="playback"    data="ivr/connecting_billing.wav"/>
     <action application="callcenter"  data="support@default"/>
+    <action application="lua"         data="cc_overflow.lua support@default"/>
   </condition>
 </extension>
 
@@ -92,6 +95,7 @@
     <action application="export"      data="ivr_step=operator_queue"/>
     <action application="set"         data="ivr_option=0"/>
     <action application="callcenter"  data="support@default"/>
+    <action application="lua"         data="cc_overflow.lua support@default"/>
   </condition>
 </extension>
 

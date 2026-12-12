@@ -315,11 +315,45 @@ Soft-delete.
 
 `adminOrOp` for reads; `adminOnly` for writes.
 
+**Audit:** every successful create, update, delete, bulk delete and import (CSV or Excel, `mode=commit`) writes an `audit_logs` row (`entity_type` `emergency_contact`; `details` = `role`, `tenant_id` of the affected contacts, `scope_tenant_id` of the caller, and ids, changed field names or counts — never contact details or file contents). Bulk delete writes one summary per affected tenant, an import one per organization. The write is best effort after the change (a failure is logged as an error), like the other audit writers.
+
 ### `GET /contacts`
 
-**Query parameters:** `page`, `limit`, `org_id`, `active`, `search`.
+All parameters are optional. Without `sort`, the order is last name, first name (as before).
 
-**Response `200`:** Paginated list of contacts.
+| Parameter | Notes |
+|---|---|
+| `page`, `limit` | Default 1 / 50; `limit` is capped at 200 |
+| `organization_id`, `department_id`, `location_id` | Positive integers (otherwise 400) |
+| `is_active` | `true` / `false` |
+| `role` | Exact role, case-insensitive |
+| `search` | Substring of first, last or full name, mobile, extension, email or role; `%` and `_` are literal |
+| `sort` | `name`, `mobile`, `extension`, `email`, `role`, `organization`, `department`, `location`, `status`, `tenant`, `created_at`, `updated_at` (otherwise 400); empty values sort last |
+| `dir` | `asc` (default) / `desc` |
+
+Scope: the caller's tenant; SUPER_ADMIN: `?tenant_id=` or all tenants.
+
+**Response `200`:** `{ contacts, total, page, limit }`. Each contact carries `organization_name`, `department_name`, `location_name`, `tenant_id`, `tenant_name`.
+
+---
+
+### `GET /contacts/roles`
+
+Distinct roles in the caller's scope (for the Role filter). **Response `200`:** `{ "roles": ["Manager", "Security"] }`
+
+---
+
+### `GET /contacts/export`
+
+CSV (UTF-8 with BOM) of **every** contact matching the same parameters as `GET /contacts` (`page` / `limit` are ignored), same authorization and tenant scope. Columns: `first_name, last_name, mobile_number, extension_number, email, role, organization, department, location, is_active, created_at, updated_at`, plus `tenant` for SUPER_ADMIN under all tenants. Values are quoted per RFC 4180; cells starting with `=`, `@`, `-`, tab, or `+` followed by non-phone characters are prefixed with `'`. More than 50,000 matching contacts → `422` (narrow the filters).
+
+---
+
+### `POST /contacts/bulk-delete`
+
+`adminOnly`. **Request:** `{ "ids": [1, 2, 3] }` (1–500 positive integers). Soft-deletes, in one statement, the listed contacts in the caller's tenant scope (same rule as `DELETE /contacts/:id`).
+
+**Response `200`:** `{ "deleted": 2, "deleted_ids": [1, 2], "not_found": [3] }` — `not_found` lists ids that are unknown, already deleted or outside the caller's scope; they are never touched.
 
 ---
 
@@ -335,58 +369,123 @@ Soft-delete.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `organization_id` | `integer` | Yes | — |
-| `first_name` | `string` | Yes | — |
-| `last_name` | `string` | Yes | — |
-| `mobile_number` | `string` | Yes | — |
-| `role` | `string` | No | — |
-| `location_id` | `integer` | No | — |
-| `department_id` | `integer` | No | — |
-| `internal_extension` | `string` | No | — |
-| `extension_number` | `string` | No | Dialed alongside mobile for ENS dual-channel blasts. |
-| `email` | `string` | No | — |
-| `gateway_id` | `integer` | No | Per-contact SIP gateway override. |
+| `organization_id` | `integer` | Yes | Must be a live organization in the caller's tenant (404 otherwise) |
+| `first_name` | `string` | Yes | Max 64 |
+| `last_name` | `string` | Yes | Max 64 |
+| `mobile_number` | `string` | One of mobile / extension | Max 32 |
+| `extension_number` | `string` | One of mobile / extension | Max 32. Dialed alongside mobile for ENS dual-channel blasts. |
+| `role` | `string` | No | Max 64 |
+| `email` | `string` | No | Valid e-mail, max 255 |
+| `department_id` | `integer` | No | Must belong to the organization (400) |
+| `location_id` | `integer` | No | Must belong to the organization (400) |
+| `is_active` | `boolean` | No | Default `true` |
 
-**Response `201`:** Created contact object.
+Other fields are ignored (the per-contact `gateway_id` override is not set through this API).
+
+**Contact identity (platform-wide):** an extension and a mobile number each belong to at most one live contact on the whole platform. Numbers are compared normalised — extension: spaces and `( ) . -` ignored, case-insensitive; mobile: only digits and a leading `+` count, a leading `00` equals `+`. Local and international forms (`0501234567` / `+966501234567`) are different numbers.
+
+**Response `201`:** Created contact object (no contact holds the extension or mobile number).
+
+**Response `200`:** The extension or mobile number already belongs to a contact of the **same organization**: that contact is updated instead of creating a second one — same `id`, group memberships and ERS / ENS assignments kept, organization never changed. Fields present in the request overwrite (an empty string or `null` clears an optional field, as in `PUT`); omitted fields keep their values. Body: the updated contact plus `"upserted": true` and `"matched_by": "extension" | "mobile" | "both"`.
+
+**Response `409`** (nothing is written):
+
+| `code` | When | Body |
+|---|---|---|
+| `IDENTIFIER_IN_OTHER_ORGANIZATION` | The number belongs to a contact of another organization (any tenant) | `error`, `field` (`extension` / `mobile` / `both`) — nothing about the other contact or organization |
+| `IDENTIFIER_CONFLICT` | The extension belongs to one contact and the mobile number to another (never merged) | `error`; `contacts` (`matched`, `id`, `name`) only when both are in the request's organization |
+| `IDENTIFIER_TAKEN` | A simultaneous request took the number first | `error` |
 
 ---
 
 ### `PUT /contacts/:id`
 
-**Request:** Partial contact object.
+**Request:** Partial contact object. Only the fields present are changed; `null` clears an optional field. `organization_id` may change to another organization of the contact's own tenant (otherwise 400); `department_id` / `location_id` must belong to the resulting organization (400). The contact must keep a mobile or an extension number (400).
 
 **Response `200`:** Updated contact object.
+
+**Response `409`:** a changed extension / mobile number held by another live contact — `IDENTIFIER_IN_USE` (same organization; `field`, `contact` `{ id, name }`) or `IDENTIFIER_IN_OTHER_ORGANIZATION` (`field` only). Keeping or re-formatting the contact's own numbers is fine.
+
+On create and update, a department or location of another organization is refused (400). A malformed `:id` → 400.
+
+---
+
+### `GET /contacts/identity-check`
+
+`adminOnly`. Feedback for the Add / Edit dialog before saving (the save checks again). **Query:** `organization_id` (required; live, in the caller's tenant, `404` otherwise), `extension_number`, `mobile_number`, `exclude_id` (the contact being edited). Writes nothing.
+
+**Response `200`:** `{ "status": "new" }` | `{ "status": "update", "matched_by", "contact": { "id", "name" } }` (same organization) | `{ "status": "other_organization", "field", "message" }` | `{ "status": "conflict", "message", "contacts"? }` (`contacts` only when both are in the organization).
 
 ---
 
 ### `DELETE /contacts/:id`
 
-Soft-delete.
+Soft-delete, in the caller's tenant scope.
 
-**Response `200`:** `{ "ok": true }`
+**Response `204`:** no content. Unknown, already deleted or another tenant's contact → `404`.
+
+---
+
+### `GET /contacts/import-template`
+
+`adminOnly`. **Query:** `format` = `xlsx` (default) or `csv`. A static file — no tenant or contact data — so every caller gets the same content.
+
+- **`xlsx`** (`emergency-contacts-template.xlsx`): sheet **Emergency Contacts** with the columns `first_name, last_name, mobile_number, extension_number, email, role, organization, department, location, is_active` (bold frozen header, filter, widths), four example rows, `mobile_number` / `extension_number` formatted as Text (leading zeros, `+` and long numbers are kept), an `is_active` drop-down (`true` / `false`, informational: `yes/no/1/0` can still be typed); sheet **Instructions** with the rules. Inline strings only, no formulas or macros.
+- **`csv`** (`emergency-contacts-template.csv`): the same header and example rows, UTF-8 with BOM, CRLF line ends, RFC 4180 quoting.
+
+Unknown `format` → `400`.
 
 ---
 
 ### `POST /contacts/bulk-upload`
 
-Upload contacts via CSV. Multipart `form-data`. Maximum file size: 5 MB.
+Import contacts from an Excel workbook (`.xlsx`) or a CSV file (`.csv`). Multipart `form-data`. `adminOnly`.
 
 **Form fields:**
 
 | Field | Notes |
 |---|---|
-| `file` | CSV file. Required columns: `first_name`, `last_name`, `mobile_number`. |
-| `organization_id` | Target organization ID. |
+| `file` | `.xlsx` or `.csv` (decided from the name and the content). Other types — `.xls`, `.xlsm`, `.ods`, binary files, a name that does not match the content, password-protected workbooks — are refused (`400`). |
+| `mode` | `commit` (default; existing callers unchanged) or `preview`: every check runs, nothing is written and no audit record is made. |
+| `organization_id` | Only for files **without** an `organization` column (older CSV files): the organization all rows go to (live, in the caller's tenant; `404` otherwise). Ignored when the file has the column. |
+| `tenant_id` | SUPER_ADMIN only: the selected or explicitly chosen target tenant (must exist and be active, `400` otherwise). **Required** under "All Tenants" for a file with an `organization` column. Ignored for other roles, whose tenant always comes from their token. |
+
+**Columns** (header names case-insensitive; `phone`/`mobile` and `extension` are aliases; other columns, e.g. `created_at`, are ignored): `first_name`, `last_name` (required), `mobile_number`, `extension_number` (at least one per row), `email`, `role`, `organization` (required on every row when the column exists), `department`, `location`, `is_active` (`true/false/yes/no/1/0`; blank = true). A missing required column or a column given twice → `400`.
+
+**Rows:** values are trimmed; empty rows are ignored. `organization` is resolved by name (case-insensitive) among the live organizations of the target tenant only; `department` / `location` by name within that organization. A name that is unknown, belongs to another organization or tenant, or matches more than one record is a row error — there is no fallback. Excel: the worksheet named "Emergency Contacts" is read (otherwise the first one); values only — a formula or error cell is a row error and is never evaluated; numbers become plain digits (never scientific notation). An unchanged example row of the template is a row error ("remove it before importing").
+
+**Contact identity:** the same platform-wide rules as `POST /contacts`, row by row in file order (earlier rows count). A row whose extension or mobile number belongs to a contact of the row's organization **updates** that contact: filled-in cells overwrite, blank cells keep the current value (`updated`; `unchanged` when nothing differs). A number of another organization, or an extension and a mobile number of two different contacts, is a row error (`conflicts`; the other contact is not disclosed). Preview and commit decide identically. All contact writers (imports, Add / Edit, the ERS broadcast API) are serialised by one transaction advisory lock, and the unique indexes of migration 051 are the final guard.
+
+**Limits:** 5 MB per file (`413`); 10,000 data rows (`413`); workbooks: at most 200 archive parts, 64 MB uncompressed per part and 128 MB in total (`413`); compressed parts are never inflated beyond their declared size (zip bombs), unsafe paths, encryption, document type declarations and malformed XML are refused (`400`).
 
 **Response `200`:**
 
 ```json
 {
-  "imported": 42,
-  "skipped": 3,
-  "errors": [{ "row": 7, "error": "Invalid mobile_number" }]
+  "preview": true,
+  "format": "xlsx",
+  "total": 46,
+  "valid": 42,
+  "invalid": 3,
+  "inserted": 0,
+  "created": 39,
+  "updated": 3,
+  "unchanged": 1,
+  "conflicts": 1,
+  "duplicates_prevented": 4,
+  "skipped": 1,
+  "updates": [{ "line": 4, "reason": "Updates an existing contact (matched by mobile)" }],
+  "duplicates": [{ "line": 5, "reason": "Same as an existing contact (matched by extension); nothing to update" }],
+  "errors": [{ "line": 7, "error": "Organization not found" },
+             { "line": 9, "error": "This mobile number is already assigned to a contact in another organization" }]
 }
 ```
+
+`preview` is present only for `mode=preview`. `valid` = `created` + `updated`; `inserted` = `created` (0 in a preview); `skipped` = `unchanged`; `duplicates_prevented` = `updated` + `unchanged`; `invalid` includes `conflicts`. Older fields keep their names. `line` is the row number as a spreadsheet shows it (the header is row 1). Row messages are sentences such as "First name is required", "Both mobile number and extension number are empty", "Department does not belong to the specified organization".
+
+**Audit (commit only):** one `contacts_imported` record per organization written to (plus one with `organization_id: null` for rows whose organization could not be resolved): `tenant_id`, `organization_id`, `format`, `total_rows`, `inserted`, `updated`, `skipped_duplicates`, `error_rows`, `conflicts`, `file_rows` — counts only.
+
+Single contacts: `contact_created`, `contact_updated`, `contact_duplicate_prevented` (Add updated an existing contact: `matched_by`, `changed_fields`) and `contact_identifier_conflict` (a refused save: `kind`, `field`, and contact ids only within the caller's organization) — never numbers or names.
 
 ---
 

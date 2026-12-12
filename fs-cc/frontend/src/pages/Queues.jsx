@@ -11,16 +11,16 @@ import CallbackSettingsFields, {
   CALLBACK_DEFAULTS, callbackPayload, callbackSettingsError,
 } from '../components/queues/CallbackSettingsFields.jsx';
 import QueueHoursFields, { HOURS_DEFAULTS, hoursPayload, hoursError } from '../components/queues/QueueHoursFields.jsx';
+import QueueOptionsFields, {
+  STRATEGIES, OPTION_DEFAULTS, optionsFromQueue, optionsError,
+} from '../components/queues/QueueOptionsFields.jsx';
+import QueueOverflowFields, {
+  OVERFLOW_DEFAULTS, overflowPayload, overflowError,
+} from '../components/queues/QueueOverflowFields.jsx';
+import ApplyToFreeswitch from '../components/queues/ApplyToFreeswitch.jsx';
 
-const STRATEGIES = [
-  { value: 'longest-idle-agent',          label: 'Longest Idle Agent' },
-  { value: 'agent-with-least-talk-time',  label: 'Least Talk Time' },
-  { value: 'round-robin',                 label: 'Round Robin' },
-  { value: 'top-down',                    label: 'Top Down (by tier)' },
-  { value: 'ring-all',                    label: 'Ring All' }
-];
-
-const EMPTY_FORM = { name: '', displayName: '', strategy: 'longest-idle-agent', maxWaitTime: 300, maxQueueSize: 50, agentNoAnswerStatus: 'On Break', slaSeconds: 20 };
+const EMPTY_FORM = { name: '', displayName: '', strategy: 'longest-idle-agent', maxWaitTime: 300, maxQueueSize: 50,
+  agentNoAnswerStatus: 'On Break', slaSeconds: 20, ...OPTION_DEFAULTS };
 
 // Queue auto-action after max-no-answer → mod_callcenter agent-no-answer-status.
 const NO_ANSWER_STATUSES = ['Available', 'On Break', 'Logged Out'];
@@ -51,6 +51,11 @@ export default function Queues() {
   const [hours, setHours]           = useState(HOURS_DEFAULTS);
   const [schedules, setSchedules]   = useState([]);
   const [hoursLoadError, setHoursLoadError] = useState(false);
+  // What happens when nobody answers (null while loading / could not be loaded).
+  const [overflow, setOverflow]     = useState(OVERFLOW_DEFAULTS);
+  const [overflowLoadError, setOverflowLoadError] = useState(false);
+  const [overflowStatus, setOverflowStatus] = useState(null);
+  const [ttsAvailable, setTtsAvailable] = useState(false);
 
   const [tierQueue, setTierQueue]         = useState(null);
   const [tierAgentToAdd, setTierAgentToAdd] = useState('');
@@ -80,7 +85,10 @@ export default function Queues() {
     cbFor.current = null;
     setCbSettings(CALLBACK_DEFAULTS); setCbZone(null); setCbLoadError(false);
     setHours(HOURS_DEFAULTS); setHoursLoadError(false);
+    setOverflow(OVERFLOW_DEFAULTS); setOverflowLoadError(false);
     Schedules.list().then(setSchedules).catch(() => setSchedules([]));
+    // Any queue's answer tells whether typed text (Piper) and the overflow files are on.
+    if (queues[0]) QueuesApi.overflow(queues[0].name).then((o) => { setTtsAvailable(Boolean(o?.tts?.enabled)); setOverflowStatus(o?.phone_system || null); }).catch(() => {});
     setModalOpen(true);
   }
 
@@ -88,7 +96,8 @@ export default function Queues() {
     setEditingName(q.name);
     setForm({ name: q.name, displayName: q.display_name, strategy: q.strategy,
               maxWaitTime: q.max_wait_time, maxQueueSize: q.max_queue_size,
-              agentNoAnswerStatus: q.agent_no_answer_status || 'On Break', slaSeconds: q.sla_seconds ?? 20 });
+              agentNoAnswerStatus: q.agent_no_answer_status || 'On Break', slaSeconds: q.sla_seconds ?? 20,
+              ...optionsFromQueue(q) });
     setFormError(null);
     setCbSettings(null); setCbZone(null); setCbLoadError(false);
     setModalOpen(true);
@@ -102,6 +111,14 @@ export default function Queues() {
     QueuesApi.hours(q.name)
       .then((h) => { if (cbFor.current === q.name) setHours({ ...HOURS_DEFAULTS, ...h }); })
       .catch(() => { if (cbFor.current === q.name) { setHours(null); setHoursLoadError(true); } });
+    setOverflow(null); setOverflowLoadError(false);
+    QueuesApi.overflow(q.name)
+      .then((o) => {
+        if (cbFor.current !== q.name) return;
+        setOverflow({ ...OVERFLOW_DEFAULTS, ...overflowPayload(o) });
+        setTtsAvailable(Boolean(o?.tts?.enabled)); setOverflowStatus(o?.phone_system || null);
+      })
+      .catch(() => { if (cbFor.current === q.name) { setOverflow(null); setOverflowLoadError(true); } });
   }
 
   async function handleSave(e) {
@@ -110,23 +127,31 @@ export default function Queues() {
     if (cbError) { setFormError(cbError); return; }
     const hError = hours ? hoursError(hours) : null;
     if (hError) { setFormError(hError); return; }
+    const oError = optionsError(form) || (overflow ? overflowError(overflow) : null);
+    if (oError) { setFormError(oError); return; }
     setSaving(true);
     setFormError(null);
     let queueSaved = false;
     let step = 'callback settings';
     try {
+      let created = null;
       if (editingName) {
         await QueuesApi.update(editingName, form);
       } else {
-        await QueuesApi.create(form);
+        created = await QueuesApi.create(form);
       }
+      // The server adds "@default" to a new name without a domain.
+      const savedName = () => editingName || created?.name || form.name;
       queueSaved = true;
       // Callback rules are saved after the queue (they need the queue to exist).
       // Not sent when they could not be loaded, so nothing is overwritten by accident.
-      if (cbSettings) await QueuesApi.saveCallbackSettings(editingName || form.name, callbackPayload(cbSettings));
+      if (cbSettings) await QueuesApi.saveCallbackSettings(savedName(), callbackPayload(cbSettings));
       // Opening hours: a new queue with no schedule has nothing to save; a failed load is never sent.
       step = 'opening hours';
-      if (hours && (editingName || hours.schedule_id)) await QueuesApi.saveHours(editingName || form.name, hoursPayload(hours));
+      if (hours && (editingName || hours.schedule_id)) await QueuesApi.saveHours(savedName(), hoursPayload(hours));
+      // When nobody answers: a new queue with the steps off has nothing to save; a failed load is never sent.
+      step = 'steps for when nobody answers';
+      if (overflow && (editingName || overflow.enabled)) await QueuesApi.saveOverflow(savedName(), overflowPayload(overflow));
       setModalOpen(false);
       await load();
     } catch (err) {
@@ -194,7 +219,8 @@ export default function Queues() {
   return (
     <div className="space-y-4">
       {isAdmin && (
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          <ApplyToFreeswitch onApplied={() => load()} />
           <button onClick={openCreate} className={buttonPrimary}>
             <Plus size={15} /> Add Queue
           </button>
@@ -208,7 +234,7 @@ export default function Queues() {
             Some saved queue settings are not active in FreeSWITCH yet
           </p>
           <p className="mt-1 text-amber-800/90 dark:text-amber-200/80">
-            Calls follow the FreeSWITCH value until the queue configuration file is exported and reloaded.
+            Calls follow the FreeSWITCH value until {isAdmin ? <>you press <b>Apply to FreeSWITCH</b></> : 'an admin applies the queue settings to FreeSWITCH'}.
           </p>
           <ul className="mt-2 space-y-0.5 text-amber-900 dark:text-amber-100">
             {drift.drift.map((d) => (
@@ -315,7 +341,13 @@ export default function Queues() {
               {STRATEGIES.map((s) => (
                 <option key={s.value} value={s.value} className="dark:bg-panel-surface bg-white">{s.label}</option>
               ))}
+              {!STRATEGIES.some((s) => s.value === form.strategy) && (
+                <option value={form.strategy} className="dark:bg-panel-surface bg-white">{form.strategy}</option>
+              )}
             </select>
+            <span className="block text-xs text-ink-dim mt-1 leading-snug">
+              {STRATEGIES.find((s) => s.value === form.strategy)?.hint}
+            </span>
           </FormField>
           <FormField label="Service level target (sec)" hint="Calls answered within this time count as meeting the service level (common: 20).">
             <input type="number" min="1" max="3600" step="1" required value={form.slaSeconds}
@@ -343,6 +375,13 @@ export default function Queues() {
               ))}
             </select>
           </FormField>
+          <QueueOptionsFields value={form} onChange={(patch) => setForm((f) => ({ ...f, ...patch }))} ttsAvailable={ttsAvailable} />
+          {overflow
+            ? <QueueOverflowFields value={overflow} onChange={setOverflow} queues={queues} selfName={editingName}
+                ttsAvailable={ttsAvailable} status={overflowStatus} />
+            : <p className="text-xs text-ink-dim border-t border-border pt-4">
+                {overflowLoadError ? 'The steps for when nobody answers could not be loaded; they are left unchanged.' : 'Loading the steps for when nobody answers…'}
+              </p>}
           {cbSettings
             ? <CallbackSettingsFields value={cbSettings} onChange={setCbSettings} businessZone={cbZone} />
             : <p className="text-xs text-ink-dim border-t border-border pt-4">

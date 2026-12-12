@@ -80,9 +80,9 @@ function OutcomeCell({ row }) {
 
 // ── Client-side CSV export (M2 Part D: says so when the limit cuts the period) ──
 
-async function downloadCSV(from, to) {
-  const { rows, truncated } = await fetchForExport(ReportsApi.cdr, { from, to });
-  const blob = new Blob([buildCdrCsv(rows)], { type: 'text/csv' });
+async function downloadCSV(from, to, cats = [], tagParams = {}) {
+  const { rows, truncated } = await fetchForExport((p) => ReportsApi.cdr({ ...p, ...tagParams }), { from, to });
+  const blob = new Blob([buildCdrCsv(rows, cats)], { type: 'text/csv' });
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
   a.href = url;
@@ -103,13 +103,18 @@ export default function CDRTable({ from, to }) {
   const [exporting,  setExporting]  = useState(false);
   const [exportNote, setExportNote] = useState(null);   // { text, truncated }
   const [dispFilter, setDispFilter] = useState('');
+  // Call reasons (IVR labels): one column + one filter per category used in the IVRs.
+  const [cats,       setCats]       = useState([]);     // [{ key, name, values:[{value}] }]
+  const [tagFilters, setTagFilters] = useState({});     // { [key]: value }
+  const [hiddenTags, setHiddenTags] = useState(null);   // null = default (first two visible)
 
-  const load = useCallback(async (pg = 0, disp = dispFilter) => {
+  const load = useCallback(async (pg = 0, disp = dispFilter, tags = tagFilters) => {
     setLoading(true);
     setError(null);
     try {
       const params = { from, to, limit: PAGE_SIZE + 1, offset: pg * PAGE_SIZE };
       if (disp) params.disposition = disp;
+      Object.entries(tags).forEach(([k, v]) => { if (v) params[`tag_${k}`] = v; });
       const data = await ReportsApi.cdr(params);
       setHasMore(data.length > PAGE_SIZE);
       setRows(data.slice(0, PAGE_SIZE));
@@ -119,9 +124,33 @@ export default function CDRTable({ from, to }) {
     } finally {
       setLoading(false);
     }
-  }, [from, to, dispFilter]);
+  }, [from, to, dispFilter, tagFilters]);
 
   useEffect(() => { load(0); }, [from, to]);
+
+  useEffect(() => {
+    let off = false;
+    ReportsApi.callReasons({ from, to })
+      .then((d) => { if (!off) setCats(Array.isArray(d?.categories) ? d.categories : []); })
+      .catch(() => { if (!off) setCats([]); });
+    return () => { off = true; };
+  }, [from, to]);
+
+  // Categories seen on the loaded rows but unknown to the report (fallback: show the key).
+  const allCats = [...cats];
+  rows.forEach((r) => Object.keys(r.tags || {}).forEach((k) => {
+    if (!allCats.some((c) => c.key === k)) allCats.push({ key: k, name: k, values: [] });
+  }));
+  const visibleCats = allCats.filter((c, i) => (hiddenTags ? !hiddenTags.includes(c.key) : i < 2));
+  function toggleTagCol(key) {
+    const current = hiddenTags ?? allCats.filter((c, i) => i >= 2).map((c) => c.key);
+    setHiddenTags(current.includes(key) ? current.filter((k) => k !== key) : [...current, key]);
+  }
+  function handleTagFilter(key, value) {
+    const next = { ...tagFilters, [key]: value };
+    setTagFilters(next);
+    load(0, dispFilter, next);
+  }
 
   function handleDispChange(e) {
     setDispFilter(e.target.value);
@@ -132,7 +161,7 @@ export default function CDRTable({ from, to }) {
     setExporting(true);
     setExportNote(null);
     try {
-      const result = await downloadCSV(from, to);
+      const result = await downloadCSV(from, to, allCats, Object.fromEntries(Object.entries(tagFilters).filter(([, v]) => v).map(([k, v]) => [`tag_${k}`, v])));
       setExportNote({ text: exportNotice(result), truncated: result.truncated });
     }
     catch (err) { setError('CSV export failed: ' + err.message); }
@@ -178,6 +207,39 @@ export default function CDRTable({ from, to }) {
               <option value="waiting">Waiting</option>
             </select>
           </div>
+
+          {/* Call reasons filters (one per category) */}
+          {allCats.filter((c) => (c.values || []).length > 0).map((c) => (
+            <select
+              key={c.key}
+              aria-label={`${c.name} filter`}
+              value={tagFilters[c.key] || ''}
+              onChange={(e) => handleTagFilter(c.key, e.target.value)}
+              className="px-3 py-1.5 rounded-lg border border-border-strong dark:border-panel-border
+                bg-white dark:bg-panel-raised text-sm text-ink dark:text-ink-dim
+                focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+            >
+              <option value="">{`All ${c.name}`}</option>
+              {c.values.map((v) => <option key={v.value} value={v.value}>{v.value}</option>)}
+            </select>
+          ))}
+
+          {/* Column picker for call reasons beyond the first two */}
+          {allCats.length > 2 && (
+            <details className="relative">
+              <summary className="list-none cursor-pointer px-3 py-1.5 rounded-lg border border-border dark:border-panel-border text-xs font-medium text-ink-dim">
+                Columns
+              </summary>
+              <div className="absolute right-0 z-10 mt-1 min-w-[10rem] p-2 rounded-md border border-border dark:border-panel-border bg-white dark:bg-panel-raised space-y-1">
+                {allCats.map((c) => (
+                  <label key={c.key} className="flex items-center gap-2 text-xs text-ink-dim">
+                    <input type="checkbox" checked={visibleCats.some((v) => v.key === c.key)} onChange={() => toggleTagCol(c.key)} />
+                    {c.name}
+                  </label>
+                ))}
+              </div>
+            </details>
+          )}
 
           {/* Refresh */}
           <button
@@ -232,6 +294,7 @@ export default function CDRTable({ from, to }) {
               <TH>Caller (ANI)</TH>
               <TH>DNIS</TH>
               <TH>Queue</TH>
+              {visibleCats.map((c) => <TH key={c.key}>{c.name}</TH>)}
               <TH>Agent</TH>
               <TH>Wait / Ring</TH>
               <TH>Talk</TH>
@@ -245,7 +308,7 @@ export default function CDRTable({ from, to }) {
           <tbody className="divide-y divide-border dark:divide-panel-border">
             {loading && rows.length === 0 && (
               <tr>
-                <td colSpan={12} className="py-12 text-center text-sm text-ink-faint">
+                <td colSpan={12 + visibleCats.length} className="py-12 text-center text-sm text-ink-faint">
                   <RefreshCw size={18} className="animate-spin mx-auto mb-2 text-blue-400" />
                   Loading records…
                 </td>
@@ -253,7 +316,7 @@ export default function CDRTable({ from, to }) {
             )}
             {!loading && rows.length === 0 && (
               <tr>
-                <td colSpan={12} className="py-12 text-center text-sm text-ink-faint">
+                <td colSpan={12 + visibleCats.length} className="py-12 text-center text-sm text-ink-faint">
                   No records found for the selected date range and filter.
                 </td>
               </tr>
@@ -277,6 +340,13 @@ export default function CDRTable({ from, to }) {
                     {r.queue_display_name || r.queue_name || '—'}
                   </span>
                 </td>
+                {visibleCats.map((c) => (
+                  <td key={c.key} className="td" data-testid={`cdr-tag-${c.key}`}>
+                    {r.tags?.[c.key]
+                      ? <span className="text-ink dark:text-ink-dim">{r.tags[c.key]}</span>
+                      : <span className="text-ink-faint">—</span>}
+                  </td>
+                ))}
                 <td className="td">
                   <AgentCell
                     agent={r.agent}

@@ -6,6 +6,7 @@ import { checkQueueDrift } from '../services/eslService.js';
 import { writeAndReloadXml, generateCallcenterXml } from '../utils/queueXml.js';
 import { getCallbackSettings, putCallbackSettings } from '../controllers/callbacksController.js';
 import { getQueueHours, putQueueHours } from '../controllers/schedulesController.js';
+import { getQueueOverflow, putQueueOverflow } from '../controllers/overflowController.js';
 
 const router = Router();
 
@@ -23,6 +24,8 @@ router.get('/:queueName', asyncHandler(queues.getQueue));
 router.get('/:queueName/callback-settings', asyncHandler(getCallbackSettings));
 // M4a: opening hours per queue (read: any staff user; change: admin). Saved only until 4b.
 router.get('/:queueName/hours',             asyncHandler(getQueueHours));
+// When the queue lets a caller go (no agent / nobody answered): retries, then a final step.
+router.get('/:queueName/overflow',          asyncHandler(getQueueOverflow));
 
 // Admin-only mutations
 router.post('/',                             requireAdmin, asyncHandler(queues.createQueue));
@@ -33,5 +36,6 @@ router.put('/:queueName/tiers/:agentId',     requireAdmin, asyncHandler(queues.s
 router.delete('/:queueName/tiers/:agentId',  requireAdmin, asyncHandler(queues.removeTier));
 router.put('/:queueName/callback-settings',   requireAdmin, asyncHandler(putCallbackSettings));
 router.put('/:queueName/hours',               requireAdmin, asyncHandler(putQueueHours));
+router.put('/:queueName/overflow',            requireAdmin, asyncHandler(putQueueOverflow));
 
 export default router;

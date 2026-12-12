@@ -24,7 +24,7 @@ vi.mock('../../../db/pool.js', () => ({ query: vi.fn(), pool: { connect: vi.fn()
 
 import { evaluate } from '../../../services/scheduleService.js';
 import {
-  buildTimeline, queueFileName, renderQueueFile, createHoursWriter, DEFAULT_MESSAGE,
+  buildTimeline, queueFileName, renderQueueFile, createHoursWriter, DEFAULT_MESSAGE, scheduleFileName,
 } from '../../../services/hoursFileService.js';
 
 const { lua, lauxlib, lualib, to_luastring } = fengari;
@@ -433,7 +433,7 @@ describe('writeAll / requestRefresh', () => {
     const w = createHoursWriter({ getDir: () => dir, loadQueues: async () => LINKS, loadSchedules: async () => [SCHED], now: () => NOW, log: quietLog });
     expect(w.getStatus()).toMatchObject({ enabled: true, ok: false, last_written_at: null });
     await w.writeAll();
-    expect((await fsp.readdir(dir)).sort()).toEqual(['README.txt', 'sales@default.hrs', 'support_desk.hrs']);
+    expect((await fsp.readdir(dir)).sort()).toEqual(['README.txt', 'sales@default.hrs', 'schedules', 'support_desk.hrs']);
     const sales = await fsp.readFile(path.join(dir, 'sales@default.hrs'), 'utf8');
     expect(sales).toBe(renderQueueFile({ queueName: 'sales@default', schedule: SCHED, hours: LINKS[0], nowMs: NOW }));
     expect(await fsp.readFile(path.join(dir, 'support_desk.hrs'), 'utf8')).toContain('\naction=queue\ntarget=sales@default\n');
@@ -450,7 +450,8 @@ describe('writeAll / requestRefresh', () => {
     const broken = { ...SCHED, get hours() { throw new Error('bad schedule'); } };
     const w = createHoursWriter({ getDir: () => dir, loadQueues: async () => [LINKS[0]], loadSchedules: async () => [broken], log: quietLog });
     await w.writeAll();
-    expect(await fsp.readdir(dir)).toEqual(['sales@default.hrs']);
+    expect((await fsp.readdir(dir)).filter((n) => n !== 'schedules')).toEqual(['sales@default.hrs']);
+    expect(await fsp.readdir(path.join(dir, 'schedules'))).toEqual([]);   // no temp file left there either
     expect(await fsp.readFile(path.join(dir, 'sales@default.hrs'), 'utf8')).toBe('previous good file');
     expect(w.getStatus()).toMatchObject({ ok: false, error: expect.stringContaining('bad schedule') });
   });
@@ -532,5 +533,103 @@ describe('writeAll / requestRefresh', () => {
     expect(w.getStatus()).toMatchObject({ ok: true, files: 0 });
     w.stop();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+// ── M4c: one hours file per schedule + cc_hours.lua as a library ─────────────
+describe('M4c — schedules/<id>.hrs for every schedule', () => {
+  const tmpDirs = [];
+  const mkTmp = async () => { const d = await fsp.mkdtemp(path.join(os.tmpdir(), 'cc-hours-')); tmpDirs.push(d); return d; };
+  afterEach(async () => {
+    for (const d of tmpDirs.splice(0)) await fsp.rm(d, { recursive: true, force: true });
+  });
+  const OFFICE = { id: 7, name: 'Office', timezone: 'Asia/Dubai', hours: weekdays('09:00', '17:00'), closures: [] };
+  const XMAS = { id: 12, name: 'Christmas desk', timezone: 'Europe/London', hours: weekdays('09:00', '17:00'),
+    closures: [{ name: 'Christmas', start_date: '2026-12-24', end_date: '2026-12-26', open: null, close: null }] };
+  const LINK = { queue: 'sales@default', schedule_id: 7, closed_action: 'queue', closed_target: 'other@default', closed_message: 'closed_x.wav' };
+  const NOW = at('2026-12-07T06:00:00Z');
+
+  it('writes a file for every schedule (used by a queue or not) with queue=schedule:<id>, action=message', async () => {
+    const dir = await mkTmp();
+    const w = createHoursWriter({ getDir: () => dir, loadQueues: async () => [LINK], loadSchedules: async () => [OFFICE, XMAS], now: () => NOW, log: quietLog });
+    await w.writeAll();
+    expect(scheduleFileName(12)).toBe('12.hrs');
+    expect((await fsp.readdir(path.join(dir, 'schedules'))).sort()).toEqual(['12.hrs', '7.hrs']);
+    const text = await fsp.readFile(path.join(dir, 'schedules', '12.hrs'), 'utf8');
+    expect(text).toBe(renderQueueFile({ queueName: 'schedule:12', schedule: XMAS, hours: { closed_action: 'message' }, nowMs: NOW }));
+    expect(text).toContain(`\nqueue=schedule:12\n`);
+    expect(text).toContain(`\naction=message\ntarget=\nmessage=${DEFAULT_MESSAGE}\n`);
+    expect(text.endsWith('end=1\n')).toBe(true);
+    // The queue's own closed action does not leak into the schedule file.
+    expect(await fsp.readFile(path.join(dir, 'schedules', '7.hrs'), 'utf8')).not.toContain('other@default');
+    // Queue files unchanged: same text as before M4c, status counts queue files only.
+    expect(await fsp.readFile(path.join(dir, 'sales@default.hrs'), 'utf8'))
+      .toBe(renderQueueFile({ queueName: 'sales@default', schedule: OFFICE, hours: LINK, nowMs: NOW }));
+    expect(w.getStatus()).toMatchObject({ ok: true, files: 1, error: null });
+  });
+
+  it('removes files of deleted schedules; queue cleanup never touches the schedules folder', async () => {
+    const dir = await mkTmp();
+    await fsp.mkdir(path.join(dir, 'schedules'));
+    await fsp.writeFile(path.join(dir, 'schedules', '99.hrs'), 'old');
+    await fsp.writeFile(path.join(dir, 'schedules', 'notes.txt'), 'keep');
+    await fsp.writeFile(path.join(dir, 'gone_queue.hrs'), 'old');
+    const w = createHoursWriter({ getDir: () => dir, loadQueues: async () => [], loadSchedules: async () => [OFFICE], now: () => NOW, log: quietLog });
+    await w.writeAll();
+    expect((await fsp.readdir(dir)).sort()).toEqual(['schedules']);
+    expect((await fsp.readdir(path.join(dir, 'schedules'))).sort()).toEqual(['7.hrs', 'notes.txt']);
+    // Schedule deleted → its file goes on the next run.
+    const w2 = createHoursWriter({ getDir: () => dir, loadQueues: async () => [], loadSchedules: async () => [], now: () => NOW, log: quietLog });
+    await w2.writeAll();
+    expect(await fsp.readdir(path.join(dir, 'schedules'))).toEqual(['notes.txt']);
+    expect(w2.getStatus()).toMatchObject({ ok: true });
+  });
+
+  it('the schedule file decided by cc_hours.lua says the same as evaluate() (open / closed / holiday)', async () => {
+    const text = renderQueueFile({ queueName: 'schedule:12', schedule: XMAS, hours: { closed_action: 'message' }, nowMs: at('2026-12-21T00:00:00Z') });
+    for (const [iso, want] of [['2026-12-22T10:00:00Z', 'open'], ['2026-12-22T20:00:00Z', 'closed'], ['2026-12-25T10:00:00Z', 'holiday']]) {
+      expect(expectedState(evaluate(XMAS, at(iso)))).toBe(want);
+      expect(decide(text, S(iso)).decision).toBe(want);
+    }
+  });
+});
+
+describe('M4c — cc_hours.lua as a library (CC_HOURS_AS_LIBRARY)', () => {
+  // A fake FreeSWITCH that records every call: in library mode main must not run at all.
+  const prelude = (asLibrary) => `
+    CALLS = {}
+    local function rec(s) CALLS[#CALLS + 1] = s end
+    ${asLibrary ? 'CC_HOURS_AS_LIBRARY = true' : ''}
+    freeswitch = {
+      getGlobalVariable = function(k) rec("global:" .. k); return nil end,
+      consoleLog = function(level, msg) rec("log:" .. level) end,
+      API = function() rec("api"); return { executeString = function() return "" end } end,
+    }
+    session = {
+      ready = function() rec("ready"); return true end,
+      getVariable = function() rec("get"); return nil end,
+      setVariable = function(_, k) rec("set:" .. k) end,
+      answer = function() rec("answer") end, sleep = function() end, streamFile = function() end,
+      execute = function() rec("exec") end, hangup = function() rec("hangup") end,
+    }
+    argv = { "sales@default" }
+    function __calls() return table.concat(CALLS, ",") end
+    function __dirs(a, b) return table.concat(cc_hours_dirs(a, b), ",") end`;
+
+  it('main does not run (no FreeSWITCH or session call) and the functions are available', () => {
+    const L = luaState(prelude(true));
+    expect(L.callStr('__calls')).toBe('');
+    expect(L.callStr('__dirs', '/x/cc-hours', '/st')).toBe('/x/cc-hours');
+    expect(L.callStr('__dirs', null, '/st')).toBe('/st/cc-hours,/opt/freeswitch/var/lib/freeswitch/cc-hours');
+    const NOW = 1_800_000_000;
+    const text = ['version=1', 'queue=schedule:7', `generated=${NOW}`, `valid_until=${NOW + 3600}`, 'action=message',
+      'target=', 'message=cc_closed_default.wav', `open=${NOW - 10}-${NOW + 10}`, `holiday=${NOW + 10}-${NOW + 99}`, 'end=1', ''].join('\n');
+    const d = (now) => L.callStr('__decide', text, now).split('|')[0];
+    expect([d(NOW), d(NOW + 20), d(NOW + 200), d(NOW + 9999)]).toEqual(['open', 'holiday', 'closed', 'failopen']);
+  });
+
+  it('without the flag the queue script still runs main inside FreeSWITCH (unchanged)', () => {
+    const L = luaState(prelude(false));
+    expect(L.callStr('__calls')).toMatch(/^global:CC_HOURS_ENFORCE,ready,get,set:cc_hours_checked/);
   });
 });

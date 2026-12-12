@@ -366,6 +366,93 @@ across server restarts.
 
 ---
 
+### SUPER_ADMIN Global Administrative Access — Permanent Governance Rule
+
+**Status:** permanent platform invariant (approved 2026-11-05). Applies to every existing
+and future module, page, route and API. It is not a feature-specific exception.
+
+#### 1. Principle
+
+SUPER_ADMIN is the highest administrative role. It has **full administrative access to all
+tenants and to every tenant-scoped feature**: view, search, filter, sort, create, configure,
+edit, delete, bulk operations, import, export, activate/deactivate, associations and
+assignments, deployment and operational management, reports and administrative
+configuration. SUPER_ADMIN must never be restricted by tenant selection, "All Tenants"
+mode, organization selection, frontend visibility conditions, capability matrices, route
+middleware, feature checks, or read-only rules written for lower roles.
+
+#### 2. "All Tenants" (no tenant selected)
+
+- Lists, search, filters, sorting, reports and exports span all tenants. Where rows of
+  several tenants appear together, the tenant is shown (e.g. a Tenant column).
+- Records of any tenant can be opened, edited, deleted and included in bulk operations.
+- An operation on an existing record takes its tenant **from the record** (or from the
+  record it references), never from the caller — it must not be refused merely because no
+  tenant is selected.
+- Creating a tenant-owned record requires an **explicit, valid target tenant**: either the
+  selected tenant or an owning reference that determines it (e.g. an organization). The
+  UI must make the target visible (e.g. organization options labelled with their tenant).
+
+#### 3. A tenant selected
+
+- Full administrative access within that tenant; never silently reduced to lower-role
+  permissions. Records of other tenants are out of scope (404) while it is selected.
+- The selection travels with every request (`?tenant_id` / `body.tenant_id`, including
+  multipart uploads) so the server, not the UI, applies it.
+
+#### 4. Other roles
+
+ADMIN stays bound to its own tenant (from the token; request `tenant_id` is ignored).
+SUPERVISOR, OPERATOR and VIEWER keep exactly their defined permissions. A change made for
+SUPER_ADMIN must never widen another role.
+
+#### 5. Frontend requirements
+
+- Use the capability matrix (`frontend/src/auth/permissions.js`, `can()`); every
+  capability that grants an administrative action includes `SUPER_ADMIN`. No inline
+  `role === 'ADMIN'` checks that leave SUPER_ADMIN out.
+- Actions SUPER_ADMIN may perform are visible and usable in both modes; when a create
+  needs a target tenant, the UI asks for it (`needsTenantSelection`) instead of hiding the
+  feature.
+- On tenant switch, pages clear selections, filters and rows of the previous tenant.
+
+#### 6. Backend requirements (authoritative)
+
+- Every role middleware in `middleware/rbac.js` includes `SUPER_ADMIN`; routes use the
+  named middleware, not ad-hoc role lists.
+- Tenant scope comes only from `middleware/tenantScope.js`: `effectiveTenantId` (reads:
+  null = all tenants for SUPER_ADMIN), `requireTenantForWrite` / `resolveCreateTenant`
+  (creates), and record-derived tenants for updates, deletes and operations.
+- Queries use `($n::int IS NULL OR tenant_id = $n)` so the same code serves both modes.
+
+#### 7. Safeguards that still apply to SUPER_ADMIN
+
+Full access is not a validation bypass. Always enforce: authentication; valid, active
+tenant and organization references; department / location (and similar child) ownership
+by the owning organization; a record never moves to another tenant through an edit;
+referential integrity; required fields and business rules; safe 400/404 handling of
+invalid or unknown identifiers; explicit confirmation of destructive actions in the UI;
+audit logging of sensitive administrative operations where the module supports it. Never
+weaken a check for other roles to make SUPER_ADMIN work.
+
+#### 8. Required test coverage for every tenant-scoped feature
+
+Backend integration tests, against real authenticated requests, must show:
+1. SUPER_ADMIN under All Tenants performs each supported operation on records of at least
+   two tenants (read, create with an explicit target, update, delete, bulk, import/export);
+2. SUPER_ADMIN with a tenant selected is limited to that tenant (other tenant → 404 /
+   not affected);
+3. ADMIN of one tenant cannot read or change another tenant's records, including through
+   forged `tenant_id`, filters, search, exports and bulk ids;
+4. lower roles get 403 where the route requires it;
+5. invalid / unknown / foreign references are refused for every role, SUPER_ADMIN included.
+
+Frontend tests must pin the capability matrix to the route middleware
+(`frontend/src/__tests__/permissions.test.js`). Examples: `superAdminIvr.test.js`,
+`contactsEnterprise.test.js`, `tenantUnification.test.js`.
+
+---
+
 ## Platform Observability & Logging Governance
 
 **This section is a permanent mandatory governance rule.**
@@ -1109,3 +1196,64 @@ Any task touching more than one repository must proceed in phases:
 - **Phase 4 — Build and test:** Docker build, integration test, report results.
 
 **Stop at the end of each phase. Do not proceed to the next phase without explicit approval.**
+
+### Environment Layers (Where Code Lives vs. Runs)
+
+| Layer | Path / host | Allowed | Forbidden |
+|---|---|---|---|
+| 1. Laptop authoritative repo | `C:\Users\USER\Documents\fs-enrs` (and fs-cc, fs-cp) | Edit code, commit, push. Sole source of truth. | Running the live stack against it. |
+| 2. WSL test clone | a WSL-native clone with its OWN node_modules/venv | `git pull`, install deps, run tests, run an ISOLATED dev instance | Editing source here as the authority; sharing deps with the laptop |
+| 3. Dev server runtime | `/opt/freeswitch-ui/fs-enrs` (+ systemd/PM2, FreeSWITCH) | Pull tested code, restart/redeploy, smoke-test | Editing source here; treating it as authoritative |
+| 4. fs-cp integration | fs-cp repo | Promote a tested, committed point of fs-enrs/fs-cc; build images | Authoring application code (see rules above) |
+
+Code moves layer 1 → 2 → 3, and (separately) layer 1 → fs-cp. It never moves backward.
+
+### Restart Is Not a Deploy
+
+A `systemctl restart` / `pm2 restart` runs whatever code is **already on disk** — it does not fetch
+new code. Before restarting or redeploying to prove a change, VERIFY the new code actually landed:
+- `git -C <path> log -1 --oneline` shows the expected commit, and
+- grep the specific changed line/symbol in the deployed file.
+Only then restart. Generated artifacts (e.g. `ivr_executor.lua`) must also be **regenerated via their
+build step** (IVR Deploy), not merely picked up by a restart.
+
+### Repository Hygiene
+
+- `.gitignore` must exclude: `node_modules/`, `venv/`, `.venv/`, `__pycache__/`, `*.pyc`, every
+  `*.env` except `*.env.example`, build output, and logs.
+- **One `node_modules`/`venv` per environment.** Never share or copy them between the laptop and the
+  WSL/dev-server layers — native binaries (rollup, esbuild, onnxruntime) are platform-specific and
+  will break. Each layer runs its own install.
+- Lockfiles (`package-lock.json`, pinned `requirements*.txt`) are tracked and kept in a state that
+  lets a deploy target `git pull` cleanly — never commit a half-resolved or platform-specific lock
+  that blocks pull/install on another layer.
+
+### Environment Variables (applies to fs-enrs AND fs-cc)
+
+- Only `*.env.example` is tracked. A real `.env` is NEVER committed.
+- When you add code that reads a new env var, **in the same commit** add it to that service's
+  `.env.example` with a safe default/placeholder (never a real secret) and document what it controls.
+  fs-cp then wires it into compose per its Environment-Variable Wiring Rule.
+
+### Adding or Changing Any Backend Service (generic checklist)
+
+For any backend/service change (not tied to one specific service):
+1. Author + test it in the authoritative repo (fs-enrs/fs-cc); it needs its **own `.env.example`
+   entries** for any new vars.
+2. **Run its tests green in the WSL test layer BEFORE touching the dev server.**
+3. Commit it. **Only a tested, COMMITTED point of fs-enrs/fs-cc may be promoted to fs-cp** — never
+   uncommitted working-tree state. fs-cp verifies the promoted code by content compare (LF-normalized
+   git blob) per FS-CP-GOVERNANCE §7; this is stricter than a tag pointer, and no tag system is used.
+4. A new standalone service also needs its Dockerfile / compose service / healthcheck (+ the dual-URL
+   pattern if other containers call it) per FS-CP-GOVERNANCE §5/§14.
+
+### Known Security Debt — .env files committed in dev repos
+
+These real `.env` files are tracked in git and must be remediated — `git rm --cached`, purge from
+history, and rotate the exposed credentials:
+- `fs-enrs/backend/.env`
+- `fs-enrs/frontend/.env`
+- `fs-cc/backend/.env` (also recorded in FS-CP-GOVERNANCE §8)
+
+Until remediated: never propagate them into fs-cp, and verify each is `.gitignore`d so no further
+versions are committed.

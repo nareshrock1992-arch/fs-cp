@@ -87,6 +87,12 @@ export const Queues = {
   // Opening hours per queue (M4a): which schedule, and what callers get when closed
   hours:     (name)           => api.get(`/queues/${encodeURIComponent(name)}/hours`).then(r => r.data),
   saveHours: (name, payload)  => api.put(`/queues/${encodeURIComponent(name)}/hours`, payload).then(r => r.data),
+  // When the queue lets a caller go (no agent / nobody answered): retries, then a final step
+  overflow:     (name)          => api.get(`/queues/${encodeURIComponent(name)}/overflow`).then(r => r.data),
+  saveOverflow: (name, payload) => api.put(`/queues/${encodeURIComponent(name)}/overflow`, payload).then(r => r.data),
+  // Apply to FreeSWITCH: preview of callcenter.conf.xml, then write + reload
+  previewXml: ()                => api.get('/queues/preview-xml', { responseType: 'text' }).then(r => r.data),
+  applyXml:   ()                => api.post('/queues/export-xml').then(r => r.data),
 };
 
 // ---- Business hours (M4a; read = staff, write = manage_business_hours) ----
@@ -132,6 +138,7 @@ export const Reports = {
   agentPerformance: (params) => api.get('/reports/agent-performance', { params }).then(r => r.data),
   agentDaily:       (params) => api.get('/reports/agent-daily',        { params }).then(r => r.data),
   ivrPaths:         (params) => api.get('/reports/ivr-paths',         { params }).then(r => r.data),
+  callReasons:      (params) => api.get('/reports/call-reasons',      { params }).then(r => r.data),
   callVolume:       (params) => api.get('/reports/call-volume',        { params }).then(r => r.data),
   cdr:              (params) => api.get('/reports/cdr',                { params }).then(r => r.data),
   exportUrl: (type, format, from, to) => {

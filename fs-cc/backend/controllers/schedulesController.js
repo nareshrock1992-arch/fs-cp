@@ -16,7 +16,8 @@ import { getHoursStatus, requestRefresh } from '../services/hoursFileService.js'
 //   GET    /api/schedules/:id/check             staff — "Check a time"
 //   POST   /api/schedules                       manage_business_hours (admins implicitly)
 //   PUT    /api/schedules/:id                   manage_business_hours
-//   DELETE /api/schedules/:id                   manage_business_hours (409 when a queue uses it)
+//   DELETE /api/schedules/:id                   manage_business_hours (409 when a queue uses it;
+//                                               M4c: 409 SCHEDULE_IN_USE when an fs-enrs IVR/campaign does)
 //   POST|PUT|DELETE /api/schedules/:id/closures[/:cid]   manage_business_hours
 //   GET    /api/queues/:queueName/hours         any staff user
 //   PUT    /api/queues/:queueName/hours         admin (like callback-settings)
@@ -161,6 +162,13 @@ export async function deleteSchedule(req, res) {
     used_by,
   });
   if (s.used_by.queues.length) return inUse(s.used_by);
+  // M4c: IVRs / ENS campaigns in fs-enrs that use it (reported by fs-enrs, schedule_usage).
+  const usage = await query(
+    `SELECT app, kind, ref_name FROM schedule_usage WHERE schedule_id = $1 ORDER BY app, kind, lower(ref_name), ref_name`, [id]);
+  if (usage.rows.length) {
+    return res.status(409).json({ error: 'SCHEDULE_IN_USE',
+      used_by: usage.rows.map((r) => ({ app: r.app, kind: r.kind, ref_name: r.ref_name })) });
+  }
   try {
     await query(`DELETE FROM schedules WHERE id = $1`, [id]);
   } catch (err) {

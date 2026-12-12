@@ -31,6 +31,8 @@ function diffFields(oldV, newV) {
 const STRATEGY_WORDS = {
   'longest-idle-agent': 'Longest Idle Agent', 'agent-with-least-talk-time': 'Least Talk Time',
   'round-robin': 'Round Robin', 'top-down': 'Top Down (by tier)', 'ring-all': 'Ring All',
+  'agent-with-fewest-calls': 'Fewest Calls', 'sequentially-by-agent-order': 'Sequential by Agent Order',
+  'ring-progressively': 'Ring Progressively', random: 'Random',
 };
 const QUEUE_FIELD_WORDS = {
   display_name: ['name', q],
@@ -45,9 +47,15 @@ const shown = (fmt, v) => (v == null ? '—' : fmt(v));
 
 /** "call distribution: Ring All → Top Down (by tier); service level target: 20 s → 30 s" */
 function queueDiff(oldV = {}, newV = {}) {
-  const parts = Object.keys(QUEUE_FIELD_WORDS)
+  // Known fields in the page's words first, then any other setting (FreeSWITCH options) by its name.
+  const keys = [...Object.keys(QUEUE_FIELD_WORDS), ...Object.keys(newV).filter((k) => !(k in QUEUE_FIELD_WORDS) && !IGNORED_FIELDS.has(k))];
+  const plain = [(k) => k.replace(/_/g, ' '), (v) => (typeof v === 'boolean' ? onOff(v) : v)];
+  const parts = keys
     .filter((k) => k in newV && JSON.stringify(oldV[k]) !== JSON.stringify(newV[k]))
-    .map((k) => { const [word, fmt] = QUEUE_FIELD_WORDS[k]; return `${word}: ${shown(fmt, oldV[k])} → ${shown(fmt, newV[k])}`; });
+    .map((k) => {
+      const [word, fmt] = QUEUE_FIELD_WORDS[k] || [plain[0](k), plain[1]];
+      return `${word}: ${shown(fmt, oldV[k])} → ${shown(fmt, newV[k])}`;
+    });
   return parts.length ? ` (${parts.join('; ')})` : '';
 }
 const queueName = (r) => {
@@ -85,6 +93,7 @@ const SENTENCES = {
   QUEUE_CREATED:        (r) => `Queue ${queueName(r)} added`,
   QUEUE_UPDATED:        (r) => `Queue ${queueName(r)} changed${queueDiff(r.old_value, r.new_value)}`,
   QUEUE_DELETED:        (r) => `Queue ${queueName(r)} removed`,
+  QUEUE_OVERFLOW_UPDATED: (r) => `Queue ${r.entity_id}: steps for when nobody answers changed${diffFields(r.old_value, r.new_value)}`,
   QUEUE_AGENT_ADDED:    (r) => `Agent ${r.new_value?.agent_id} added to queue ${r.entity_id} (${tier(r.new_value)})`,
   QUEUE_AGENT_UPDATED:  (r) => `Agent ${r.new_value?.agent_id} in queue ${r.entity_id}: ${tier(r.old_value)} → ${tier(r.new_value)}`,
   QUEUE_AGENT_STATE_SET: (r) => `Agent ${r.new_value?.agent_id} in queue ${r.entity_id} set to ${q(r.new_value?.state)}`,

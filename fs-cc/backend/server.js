@@ -29,8 +29,12 @@ import dispositionCodesRoutes from './routes/dispositionCodes.js';
 import activityRoutes  from './routes/activity.js';
 import callbacksRoutes from './routes/callbacks.js';
 import schedulesRoutes from './routes/schedules.js';
+import internalRoutes  from './routes/internal.js';
 import { attachWrapupRestore, recordSystemDisconnect } from './services/wrapupService.js';
 import { startHoursWriter, stopHoursWriter } from './services/hoursFileService.js';
+import { writeOverflowFiles } from './services/overflowFileService.js';
+import { syncTts } from './services/ttsService.js';
+import { startPositionAnnouncer } from './services/positionAnnouncer.js';
 
 const app    = express();
 const server = http.createServer(app);
@@ -62,6 +66,11 @@ app.get('/api/health/ready', async (_req, res) => {
 
 // ── Agent Desktop (public login + agent-authenticated endpoints) ──────────────
 app.use('/api/agent-desk', agentDeskRoutes);
+
+// ── Internal API for fs-enrs (M4c) — X-Internal-Key, never the staff login ─────
+// Business-hours schedules for IVR steps / ENS campaigns. Off (503) without
+// FSCC_INTERNAL_API_KEY. Outside /api on purpose: requireAuth must not run here.
+app.use('/internal/v1', internalRoutes);
 
 // ── Admin API (requires admin JWT) ───────────────────────────────────────────
 app.use('/api/auth', authRoutes);
@@ -172,6 +181,12 @@ async function start() {
     connectESL();
     // M4b: hours files for FreeSWITCH (once now, then hourly; off without CC_HOURS_DIR).
     startHoursWriter();
+    // Queue overflow rules for cc_overflow.lua (off without CC_HOURS_DIR).
+    writeOverflowFiles().catch(() => {});
+    // Typed queue announcements → wav files through Piper (off without PIPER_URL).
+    syncTts().catch(() => {});
+    // "You are caller number N" for queues that have it on.
+    startPositionAnnouncer().catch((e) => console.error('[position] could not start:', e.message));
     // After a restart nothing is restored from memory: logged-in browser-phone
     // agents must re-register (with a fresh ticket) within the startup grace.
     if (phonePresence) {

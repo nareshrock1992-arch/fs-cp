@@ -17,7 +17,7 @@ export const NODE_DEFAULTS = {
   play:              { audio_url: '/media/', next: '' },
   say:               { text: '', language: 'en-US', next: '' },
   gather:            { config_version: 2, retry_mode: 'internal', max_attempts: 3, reprompt_pause_ms: 700, allow_barge_in: 'yes', min_digits: 1, max_digits: 1, timeout_seconds: 5, inter_digit_timeout: 2, terminators: '', variable_name: 'gather_result', prompt_source_type: 'tts', prompt_text: '', branches: {} },
-  queue_wait:        { queue: '', max_wait_seconds: 120, recheck_interval_seconds: 5, check_timeout_seconds: 5, hold_source_type: 'none', announcement_source_type: 'none', announcement_every_seconds: 0, policy_no_available_agents: 'wait', policy_all_agents_paused: 'wait', policy_no_agents_logged_in: 'wait', policy_no_members: 'error', policy_queue_not_found: 'error', branches: {} },
+  queue_wait:        { queue: '', max_wait_seconds: 120, recheck_interval_seconds: 5, check_timeout_seconds: 5, hold_source_type: 'none', announcement_source_type: 'none', announcement_every_seconds: 0, policy_no_available_agents: 'wait', policy_all_agents_paused: 'wait', policy_no_agents_logged_in: 'wait', policy_no_members: 'error', policy_queue_not_found: 'error', max_waiting: 0, policy_queue_full: 'overflow', branches: {} },
   goto:              { target_node_id: '' },
   ens:               { ens_config_var: 'ens_configuration_id', recording_file_var: 'recorded_file_path', next: '' },
   ers:               { ers_configuration_id: '' },
@@ -32,6 +32,8 @@ export const NODE_DEFAULTS = {
   ers_overflow_wait: { hold_source_type: 'tts', hold_prompt_text: 'All emergency responders are currently engaged. Please remain on the line.', max_wait_seconds: 300, next: '' },
   ens_blast_record:  { pin_prompt_source_type: 'tts', pin_prompt_text: 'Please enter your authorization PIN followed by pound.', pin_prompt_audio_url: '', record_prompt_source_type: 'tts', record_prompt_text: 'Record your emergency message after the tone. Press pound when finished.', record_prompt_audio_url: '', max_record_seconds: 120, next: '' },
   ens_playback: { branches: { active: '', unauthorized: '', no_campaign: '', expired: '' } },
+  // Check opening hours (M4c): all four exits exist from the start, unconnected.
+  business_hours: { branches: { open: '', closed: '', holiday: '', cant_check: '' } },
 };
 
 // ── Derive edges from node fields ─────────────────────────────────────────────
@@ -293,6 +295,20 @@ function baseReducer(state, action) {
       };
     }
 
+    case 'MOVE_NODES': {
+      // Tidy up: many positions at once. Layout only, like MOVE_NODE.
+      let changed = false;
+      const next = { ...state.nodes };
+      for (const [id, p] of Object.entries(action.positions || {})) {
+        const node = next[id];
+        if (!node || (node.x === p.x && node.y === p.y)) continue;
+        next[id] = { ...node, x: p.x, y: p.y };
+        changed = true;
+      }
+      if (!changed) return state;
+      return { ...state, nodes: next, layoutDirty: true, layoutRev: (state.layoutRev || 0) + 1 };
+    }
+
     case 'DELETE_NODE': {
       const { [action.id]: _removed, ...remaining } = state.nodes;
       const cleaned = {};
@@ -488,6 +504,12 @@ export function useIvrGraph(flowUuid) {
     dispatch({ type: 'MOVE_NODE', id, x, y });
   }, []);
 
+  // Tidy up moves every node at once, so it IS undoable (one step).
+  const arrangeNodes = useCallback((positions) => {
+    pushUndoRef.current();
+    dispatch({ type: 'MOVE_NODES', positions });
+  }, []);
+
   const deleteNode = useCallback((id) => {
     pushUndoRef.current();
     dispatch({ type: 'DELETE_NODE', id });
@@ -564,7 +586,7 @@ export function useIvrGraph(flowUuid) {
     ...state,
     edges,
     dispatch,
-    addNode, duplicateNode, updateNode, moveNode, deleteNode,
+    addNode, duplicateNode, updateNode, moveNode, arrangeNodes, deleteNode,
     connect, disconnect,
     setSelected, setEntry, updateMeta, moveViewport,
     validate, saveNow, reloadDraft, restoreVersion, markDraftConflict,

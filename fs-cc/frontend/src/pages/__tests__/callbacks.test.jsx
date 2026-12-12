@@ -18,6 +18,7 @@ vi.mock('../../api/client.js', () => ({
     list: m.queues, drift: m.drift, update: m.update, create: m.create, get: vi.fn(), remove: vi.fn(),
     addTier: vi.fn(), setTier: vi.fn(), removeTier: vi.fn(), callbackSettings: m.cbGet, saveCallbackSettings: m.cbSave,
     hours: m.hoursGet, saveHours: m.hoursSave,
+    overflow: vi.fn(async () => ({})), saveOverflow: vi.fn(async () => ({})),
   },
   Schedules: { list: m.schedules },
   Agents: { list: m.agents },

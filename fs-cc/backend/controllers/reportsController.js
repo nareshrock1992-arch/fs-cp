@@ -409,6 +409,28 @@ export async function exportReport(req, res) {
     rows    = [...dtmf.rows, ...queues.rows, ...other.rows];
     columns = ['type', 'label', 'calls'];
 
+  } else if (type === 'call-reasons') {
+    // KPI groups (same data as GET /call-reasons) + a final Total row. Default grouping = pair.
+    let rep;
+    try {
+      rep = await buildCallReasons({ query: { ...req.query, kpi_by: req.query.kpi_by || 'pair' } });
+    } catch (err) {
+      if (err.status === 400) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+    const NC = 'Not classified';
+    const by = rep.kpis.by;
+    const mk = (g, isTotal) => ({
+      rows_category: by !== 'cols' ? (rep.matrix.rows || '') : '',
+      row:  isTotal ? 'Total' : (by !== 'cols' ? (g.row ?? NC) : ''),
+      cols_category: by !== 'rows' ? (rep.matrix.cols || '') : '',
+      col:  isTotal ? '' : (by !== 'rows' ? (g.col ?? NC) : ''),
+      offered: g.offered, answered: g.answered, abandoned: g.abandoned,
+      abandon_pct: g.abandon_pct, avg_wait_seconds: g.avg_wait, avg_talk_seconds: g.avg_talk, sla_pct: g.sla_pct,
+    });
+    rows = [...rep.kpis.groups.map(g => mk(g, false)), mk(rep.kpis.total, true)];
+    columns = ['rows_category','row','cols_category','col','offered','answered','abandoned','abandon_pct','avg_wait_seconds','avg_talk_seconds','sla_pct'];
+
   } else {
     return res.status(400).json({ error: 'Invalid report type' });
   }
@@ -426,9 +448,11 @@ export async function exportReport(req, res) {
   const header = columns.join(',');
   const body   = rows.map(r =>
     columns.map(c => {
-      const v = r[c] ?? '';
-      return typeof v === 'string' && (v.includes(',') || v.includes('"'))
-        ? `"${v.replace(/"/g, '""')}"` : v;
+      let v = r[c] ?? '';
+      if (typeof v !== 'string') return v;
+      // Spreadsheet formula guard: IVR labels are free text set by flow authors.
+      if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
+      return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
     }).join(',')
   ).join('\n');
 
@@ -485,6 +509,16 @@ export async function getCDRReport(req, res) {
     // Agent was offered the call but missed; caller eventually hung up
     conditions.push(`ch.abandoned = true`);
     conditions.push(`EXISTS (SELECT 1 FROM agent_history ah WHERE ah.call_uuid = ch.call_uuid AND ah.missed = true)`);
+  }
+
+  // Call reasons: tag_<key>=<value> filters (exact label; key validated, value bound).
+  for (const [qk, qv] of Object.entries(req.query)) {
+    if (!qk.startsWith('tag_') || typeof qv !== 'string' || qv === '') continue;
+    const key = qk.slice(4);
+    if (!TAG_KEY_RE.test(key)) continue;
+    conditions.push(`EXISTS (SELECT 1 FROM call_tags ct WHERE ct.call_uuid = ch.call_uuid AND ct.category_key = $${p} AND ct.value = $${p + 1})`);
+    params.push(key, qv);
+    p += 2;
   }
 
   const where = conditions.join(' AND ');
@@ -578,6 +612,8 @@ export async function getCDRReport(req, res) {
        ch.start_time,
        ch.end_time,
        ch.ivr_path,
+       -- Call reasons: {category_key: label}; {} when the call has none
+       COALESCE((SELECT jsonb_object_agg(ct.category_key, ct.value) FROM call_tags ct WHERE ct.call_uuid = ch.call_uuid), '{}'::jsonb) AS tags,
        COALESCE(q.display_name, ch.queue_name) AS queue_display_name,
 
        -- ── Wrap-up outcome (M1) — NULL until the agent (or system) saves one ──
@@ -613,4 +649,131 @@ export async function getCDRReport(req, res) {
   );
 
   res.json(rows);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/reports/call-reasons?from&to&queue&rows=<K>&cols=<K>&kpi_by=rows|cols|pair
+//
+// Business report on call_tags. Population = EXACTLY the Queue Performance one
+// (calls in range with a queue), optionally one queue, so the KPI total equals the
+// sum of Queue Performance "offered" for the same filters. KPI formulas are the
+// shared metricsSql helpers (same SLA threshold expression). "Not classified" =
+// calls with no tag for that key (value/row/col = null).
+// ─────────────────────────────────────────────────────────────────────────────
+const TAG_KEY_RE = /^[a-z0-9_]{1,32}$/;
+
+const KPI_SELECT = `
+  COUNT(*)::INT                                                   AS offered,
+  COUNT(*) FILTER (WHERE ${answered('c')})::INT                   AS answered,
+  COUNT(*) FILTER (WHERE ${abandoned('c')})::INT                  AS abandoned,
+  COALESCE(100.0 * COUNT(*) FILTER (WHERE ${abandoned('c')}) / NULLIF(COUNT(*), 0), 0)::NUMERIC(5,1) AS abandon_pct,
+  COALESCE(AVG(c.wait_seconds) FILTER (WHERE ${answered('c')}), 0)::INT AS avg_wait,
+  COALESCE(AVG(c.talk_seconds) FILTER (WHERE ${answered('c')}), 0)::INT AS avg_talk,
+  ${slaPct({ thr: SLA_THRESHOLD_BY_QUEUE })}                      AS sla_pct`;
+
+const numKpi = (r) => ({
+  offered: r.offered, answered: r.answered, abandoned: r.abandoned,
+  abandon_pct: r.abandon_pct == null ? null : Number(r.abandon_pct),
+  avg_wait: r.avg_wait, avg_talk: r.avg_talk,
+  sla_pct: r.sla_pct == null ? null : Number(r.sla_pct),
+});
+
+export async function buildCallReasons(req) {
+  const { from, to } = dateRange(req);
+  const queue  = req.query.queue || null;
+  const kpiBy  = ['rows', 'cols', 'pair'].includes(req.query.kpi_by) ? req.query.kpi_by : 'rows';
+  for (const k of ['rows', 'cols']) {
+    if (req.query[k] && !TAG_KEY_RE.test(String(req.query[k]))) {
+      const e = new Error(`Invalid ${k} category`); e.status = 400; throw e;
+    }
+  }
+  const base = `c.start_time >= $1 AND c.start_time < $2 AND c.queue_name IS NOT NULL
+                AND ($3::text IS NULL OR c.queue_name = $3)`;
+  const baseParams = [from, to, queue];
+
+  // Categories + values (calls counted once per call: PK is (call_uuid, key)).
+  const cat = await query(
+    `SELECT t.category_key AS key, MAX(t.category) AS name, t.value, COUNT(*)::INT AS calls
+       FROM calls c JOIN call_tags t ON t.call_uuid = c.call_uuid
+      WHERE ${base}
+      GROUP BY t.category_key, t.value
+      ORDER BY t.category_key, calls DESC, t.value`,
+    baseParams
+  );
+  const tot = await query(`SELECT COUNT(*)::INT AS n FROM calls c WHERE ${base}`, baseParams);
+  const offeredTotal = tot.rows[0]?.n || 0;
+
+  const byKey = new Map();
+  for (const r of cat.rows) {
+    if (!byKey.has(r.key)) byKey.set(r.key, { key: r.key, name: r.name || r.key, values: [], tagged: 0 });
+    const c = byKey.get(r.key);
+    c.values.push({ value: r.value, calls: r.calls });
+    c.tagged += r.calls;
+  }
+  const categories = [...byKey.values()]
+    .map(c => ({ key: c.key, name: c.name, values: c.values, unclassified: offeredTotal - c.tagged, _t: c.tagged }))
+    .sort((a, b) => b._t - a._t || a.key.localeCompare(b.key))
+    .map(({ _t, ...c }) => c);
+
+  const keys = categories.map(c => c.key);
+  const rowsKey = req.query.rows || keys[0] || null;
+  const colsKey = req.query.cols || keys.find(k => k !== rowsKey) || null;
+
+  // Matrix + KPI queries: a LEFT JOIN per chosen key; the PK keeps it 1 row per call.
+  const joinFor = (alias, idx) =>
+    `LEFT JOIN call_tags ${alias} ON ${alias}.call_uuid = c.call_uuid AND ${alias}.category_key = $${idx}`;
+
+  let cells = [];
+  if (rowsKey && colsKey) {
+    const m = await query(
+      `SELECT tr.value AS row, tc.value AS col, COUNT(*)::INT AS calls
+         FROM calls c ${joinFor('tr', 4)} ${joinFor('tc', 5)}
+        WHERE ${base}
+        GROUP BY tr.value, tc.value
+        ORDER BY calls DESC, tr.value NULLS LAST, tc.value NULLS LAST`,
+      [...baseParams, rowsKey, colsKey]
+    );
+    cells = m.rows;
+  }
+
+  // KPI groups
+  let groups = [];
+  const wantRows = kpiBy === 'rows' || kpiBy === 'pair';
+  const wantCols = kpiBy === 'cols' || kpiBy === 'pair';
+  if ((wantRows && !rowsKey) || (wantCols && !colsKey)) {
+    groups = [];
+  } else {
+    const joins = [], sel = [], grp = [], params = [...baseParams];
+    if (wantRows) { params.push(rowsKey); joins.push(joinFor('tr', params.length)); sel.push('tr.value AS row'); grp.push('tr.value'); }
+    else sel.push('NULL::text AS row');
+    if (wantCols) { params.push(colsKey); joins.push(joinFor('tc', params.length)); sel.push('tc.value AS col'); grp.push('tc.value'); }
+    else sel.push('NULL::text AS col');
+    const g = await query(
+      `SELECT ${sel.join(', ')}, ${KPI_SELECT}
+         FROM calls c ${joins.join(' ')}
+        WHERE ${base}
+        GROUP BY ${grp.join(', ')}
+        ORDER BY offered DESC, ${grp.map(x => `${x} NULLS LAST`).join(', ')}`,
+      params
+    );
+    groups = g.rows.map(r => ({ row: r.row, col: r.col, ...numKpi(r) }));
+  }
+
+  const t = await query(`SELECT ${KPI_SELECT} FROM calls c WHERE ${base}`, baseParams);
+  const total = { row: null, col: null, ...numKpi(t.rows[0]) };
+
+  return {
+    categories,
+    matrix: { rows: rowsKey, cols: colsKey, cells: cells.map(r => ({ row: r.row, col: r.col, calls: r.calls })) },
+    kpis: { by: kpiBy, groups, total },
+  };
+}
+
+export async function callReasons(req, res) {
+  try {
+    res.json(await buildCallReasons(req));
+  } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    throw err;
+  }
 }

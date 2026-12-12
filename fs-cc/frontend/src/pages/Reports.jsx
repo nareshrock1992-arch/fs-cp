@@ -7,6 +7,7 @@ import {
 import { Reports as ReportsApi, Stats } from '../api/client.js';
 import Panel from '../components/Panel.jsx';
 import CDRTable from '../components/reports/CDRTable.jsx';
+import CallReasonsTab from '../components/reports/CallReasonsTab.jsx';
 import AgentSessionsTab from '../components/reports/AgentSessionsTab.jsx';
 import { inputClass, buttonPrimary } from '../components/form.jsx';
 
@@ -32,7 +33,7 @@ const COLORS = {
   ivr:       '#F5A623',   // amber
 };
 
-// ── IVR section table — reused for all three IVR Paths sections ──────────────
+// ── IVR section table — reused for the Keypresses (technical) sections ──────────────
 
 function IvrSection({ title, subtitle, rows, labelKey, labelHeader, color }) {
   const total = rows.reduce((s, r) => s + Number(r.calls), 0);
@@ -95,7 +96,7 @@ const TABS = [
   { id: 'volume',    label: 'Volume Trend' },
   { id: 'queues',    label: 'Queue Performance' },
   { id: 'agents',    label: 'Agent Performance' },
-  { id: 'ivr',       label: 'IVR Paths' },
+  { id: 'ivr',       label: 'Call reasons' },
   { id: 'cdr',       label: 'CDR Report' },
   { id: 'sessions',  label: 'Agent Sessions' },
 ];
@@ -362,17 +363,15 @@ export default function Reports() {
         </Panel>
       )}
 
-      {/* ── IVR / Call-Flow Activity ──────────────────────────────────────── */}
+      {/* ── Call reasons (business labels) + collapsed raw keypress view ──── */}
       {tab === 'ivr' && (
-        <Panel eyebrow="IVR" title="Call Flow Activity">
-          {loading ? (
+        <CallReasonsTab from={from} to={to} technical={
+          loading ? (
             <p className="text-sm text-ink-dim">Loading…</p>
           ) : (ivrPaths.queues.length === 0 && ivrPaths.other.length === 0) ? (
-            <p className="text-sm text-ink-dim">No IVR data in this date range.</p>
+            <p className="text-sm text-ink-dim">No keypress data in this date range.</p>
           ) : (
             <div className="space-y-6">
-
-              {/* ── Section: Queue Destinations ───────────────────────────── */}
               {ivrPaths.queues.length > 0 && (
                 <IvrSection
                   title="Queue Destinations"
@@ -383,8 +382,6 @@ export default function Reports() {
                   color="text-lamp-ok"
                 />
               )}
-
-              {/* ── Section: Other System Events ──────────────────────────── */}
               {ivrPaths.other.length > 0 && (
                 <IvrSection
                   title="Other System Events"
@@ -395,10 +392,9 @@ export default function Reports() {
                   color="text-ink-dim"
                 />
               )}
-
             </div>
-          )}
-        </Panel>
+          )
+        } />
       )}
 
       {/* ── CDR Report ────────────────────────────────────────────────────── */}

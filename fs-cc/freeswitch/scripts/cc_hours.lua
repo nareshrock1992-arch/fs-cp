@@ -27,6 +27,13 @@ Channel variables:
   cc_hours_result=closed|holiday set when the caller was treated as closed
 
 Caller numbers are never logged.
+
+Library use (M4c, fs-enrs IVR step "Check opening hours"):
+  CC_HOURS_AS_LIBRARY = true
+  dofile(<script_dir> .. "/cc_hours.lua")   -- main does NOT run; nothing touches the call
+  cc_hours_dirs(getGlobalVariable("cc_hours_dir"), getGlobalVariable("storage_dir"))
+  cc_hours_decide(text, os.time())          -- text of <dir>/schedules/<schedule id>.hrs
+fs-cc writes one such file for every schedule (queue=schedule:<id>, action=message).
 ]]
 
 local DEFAULT_DIR = "/opt/freeswitch/var/lib/freeswitch/cc-hours"
@@ -178,8 +185,9 @@ local function main()
   if session:ready() then session:hangup("NORMAL_CLEARING") end
 end
 
--- Runs only inside FreeSWITCH (tests load this file for the pure functions).
-if freeswitch ~= nil then
+-- Runs only inside FreeSWITCH and not as a library (tests and fs-enrs load this file
+-- for the pure functions; library users set CC_HOURS_AS_LIBRARY = true first).
+if freeswitch ~= nil and not CC_HOURS_AS_LIBRARY then
   local ok, err = pcall(main)
   if not ok then
     pcall(log, "WARNING", argv and argv[1], "failopen", "error " .. string.gsub(tostring(err), "[\r\n]", " "))

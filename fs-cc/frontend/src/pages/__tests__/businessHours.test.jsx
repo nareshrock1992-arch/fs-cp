@@ -81,6 +81,17 @@ describe('Business hours — list', () => {
   });
 });
 
+describe('Business hours — delete refused by an IVR (M4c)', () => {
+  it('shows "Used by IVR: <names>" when fs-enrs uses the schedule', async () => {
+    m.remove.mockRejectedValue({ response: { status: 409, data: { error: 'SCHEDULE_IN_USE',
+      used_by: [{ app: 'enrs', kind: 'ivr', ref_name: 'Main menu' }] } } });
+    await render();
+    await click(byLabel('Delete Main office hours'));
+    expect(host.textContent).toContain('Used by IVR: Main menu.');
+    expect(host.textContent).not.toContain('SCHEDULE_IN_USE');
+  });
+});
+
 describe('Business hours — editor', () => {
   it('creates a schedule with the right payload (Monday copied to weekdays, others closed)', async () => {
     m.create.mockResolvedValue({ ...FULL, id: 9, name: 'Branch', timezone: null, hours: [], closures: [] });

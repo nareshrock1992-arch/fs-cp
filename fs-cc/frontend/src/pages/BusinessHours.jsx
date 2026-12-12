@@ -8,6 +8,7 @@ import HoursBadge from '../components/HoursBadge.jsx';
 import { FormField, inputClass, buttonPrimary, buttonSecondary } from '../components/form.jsx';
 import {
   WEEK, isTime, isCloseTime, describeNextChange, formatRange, closureHours, usedByText, describeCheck, phoneStatusLine,
+  scheduleInUseText,
 } from '../lib/hoursText.js';
 
 const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
@@ -366,6 +367,8 @@ export default function BusinessHours() {
     if (!window.confirm(`Delete "${r.name}"?`)) return;
     try { await Schedules.remove(r.id); setNotice(`Deleted "${r.name}".`); setError(null); await load(); }
     catch (e) {
+      const inUse = scheduleInUseText(e.response?.data);    // M4c: used by an IVR / campaign
+      if (inUse) { setError(inUse); return; }
       const used = e.response?.data?.used_by;
       const names = Array.isArray(used) ? used : used?.queues;
       setError(`${errText(e, 'Could not delete.')}${names?.length ? ` (used by: ${names.join(', ')})` : ''}`);

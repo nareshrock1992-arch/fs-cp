@@ -69,6 +69,22 @@ export const config = {
     dir: process.env.CC_HOURS_DIR || null,
   },
 
+  // Queue announcements typed as text are turned into wav files by the Piper TTS
+  // service fs-enrs already runs (POST /synthesize). Unset → typed text is off and
+  // queues use recorded sound files only. Files go to <CC_HOURS_DIR>/sounds.
+  piper: {
+    url: (process.env.PIPER_URL || '').trim().replace(/\/+$/, '') || null,
+    voice: process.env.PIPER_VOICE || 'en_US-lessac-medium',
+    sampleRate: Number(process.env.PIPER_SAMPLE_RATE) || 8000,
+    timeoutMs: Number(process.env.PIPER_TIMEOUT_MS) || 30000,
+  },
+
+  // M4c — read-only internal API for fs-enrs (/internal/v1, header X-Internal-Key).
+  // Unset/empty → the internal API answers 503 INTERNAL_API_DISABLED. Never logged.
+  internalApi: {
+    key: (process.env.FSCC_INTERNAL_API_KEY || '').trim() || null,
+  },
+
   // Business/reporting timezone — the ONLY thing that defines business-day
   // (calendar) boundaries for reports, dashboards and history. It is deliberately
   // decoupled from the container tz, the Node process tz, the PostgreSQL session

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isProtectedVarName } from '../utils/ivrProtectedVars.js';
+import { REPORT_CATEGORY_RE, REPORT_KEY_RE, CONTROL_CHARS_RE, reportCategoryKey } from '../utils/ivrReportTags.js';
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -115,6 +116,17 @@ const GatherNodeSchema = z.object({
   max_attempts_exceeded_source_type: z.enum(['tts', 'audio', 'none']).optional(),
   max_attempts_exceeded_text:        z.string().max(1000).optional(),
   max_attempts_exceeded_audio_url:   localAudioUrl.optional(),
+
+  // ── Business reporting (OPTIONAL) ─────────────────────────────────────────
+  // "Report this choice as" <category>, plus a label per option key. Empty/absent =
+  // not reported. Nothing about the call flow changes; see utils/ivrReportTags.js.
+  report_category: z.string().trim().max(40)
+    .regex(REPORT_CATEGORY_RE, 'category may use letters, digits, spaces, - and & only')
+    .optional(),
+  report_labels: z.record(
+    z.string().regex(REPORT_KEY_RE, 'label keys must be a single key: 0-9, * or #'),
+    z.string().trim().min(1).max(64).refine(v => !CONTROL_CHARS_RE.test(v), 'label must not contain control characters'),
+  ).optional(),
 });
 
 const GotoNodeSchema = z.object({
@@ -352,6 +364,8 @@ const QueueEligibilityNodeSchema = z.object({
   type:            z.literal('queue_eligibility'),
   queue:           z.string().min(1).max(255),
   timeout_seconds: z.number().int().min(1).max(15).optional(),
+  // Optional queue-full limit: callers already waiting ≥ this → QUEUE_FULL. 0 = off.
+  max_waiting:     z.number().int().min(0).max(1000).optional(),
   branches:        z.record(z.string(), nodeId),
 });
 
@@ -381,7 +395,21 @@ const QueueWaitNodeSchema = z.object({
   policy_no_agents_logged_in: z.enum(['wait', 'overflow']).optional(),
   policy_no_members:          z.enum(['error', 'overflow']).optional(),
   policy_queue_not_found:     z.enum(['error', 'overflow']).optional(),
+  // Queue-full limit + policy (absent policy with a limit set = overflow).
+  max_waiting:                z.number().int().min(0).max(1000).optional(),
+  policy_queue_full:          z.enum(['overflow', 'wait']).optional(),
   branches:                  z.record(z.string(), nodeId),
+});
+
+// Check opening hours (M4c). schedule_id is an fs-cc schedule id; optional in a
+// draft (dropped on the canvas before a schedule is picked) and required at
+// validate/publish (nodeRules). Exits are a fixed set; an unset holiday exit uses
+// closed and an unset cant_check exit uses open (graph validator warns on no open).
+export const BUSINESS_HOURS_EXITS = ['open', 'closed', 'holiday', 'cant_check'];
+const BusinessHoursNodeSchema = z.object({
+  type:        z.literal('business_hours'),
+  schedule_id: optionalConfigId,
+  branches:    z.record(z.enum(BUSINESS_HOURS_EXITS), nodeId).optional().default({}),
 });
 
 export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
@@ -405,6 +433,7 @@ export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
   EnsPlaybackNodeSchema.extend(BASE_NODE_FIELDS),       // ZodObject ✓
   QueueEligibilityNodeSchema.extend(BASE_NODE_FIELDS),  // ZodObject ✓
   QueueWaitNodeSchema.extend(BASE_NODE_FIELDS),         // ZodObject ✓
+  BusinessHoursNodeSchema.extend(BASE_NODE_FIELDS),     // ZodObject ✓
 ]);
 
 // Publish-time rules for values that reach SIPCommunication commands. These are not in
@@ -466,6 +495,17 @@ function nodeRules(node, ctx) {
         code: z.ZodIssueCode.custom,
         message: `min_digits (${minD}) must not exceed max_digits (${maxD})`,
       });
+    }
+    // Reporting labels: the category must produce a usable key, and every labelled
+    // key must be an option of this node.
+    if (node.report_category !== undefined && node.report_category.trim() !== ''
+        && reportCategoryKey(node.report_category) === '') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['report_category'], message: 'category needs at least one letter a-z or digit' });
+    }
+    for (const key of Object.keys(node.report_labels ?? {})) {
+      if (!Object.prototype.hasOwnProperty.call(node.branches ?? {}, key)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['report_labels'], message: `label for key "${key}" has no matching option` });
+      }
     }
     // R1 — explicit new-mode opt-in contract. The configurable retry model is
     // activated ONLY by max_attempts. If any configurable field is supplied
@@ -579,6 +619,9 @@ function nodeRules(node, ctx) {
     if (as !== 'none' && !(node.announcement_every_seconds > 0)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'an announcement source requires announcement_every_seconds > 0 (cadence)' });
     }
+  }
+  if (node.type === 'business_hours' && node.schedule_id === undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['schedule_id'], message: 'Check opening hours: choose a schedule' });
   }
   if (node.type === 'ens_blast_record') {
     const pinSt  = node.pin_prompt_source_type  ?? 'tts';

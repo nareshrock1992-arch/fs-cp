@@ -79,6 +79,25 @@ export const usedByText = (used) => {
   return q.length ? q.join(', ') : '—';
 };
 
+/**
+ * M4c — why a schedule could not be deleted because fs-enrs uses it
+ * (409 { error: 'SCHEDULE_IN_USE', used_by: [{ app, kind, ref_name }] }), in plain words:
+ * "This schedule can't be deleted. Used by IVR: Main menu, Night line. Used by notification campaign: Outage."
+ * Returns null for any other answer.
+ */
+const USAGE_KIND_WORDS = { ivr: 'IVR', ens: 'notification campaign' };
+export function scheduleInUseText(data) {
+  if (data?.error !== 'SCHEDULE_IN_USE' || !Array.isArray(data.used_by)) return null;
+  const byKind = new Map();
+  for (const u of data.used_by) {
+    const words = USAGE_KIND_WORDS[u?.kind] || 'another app';
+    if (!byKind.has(words)) byKind.set(words, []);
+    if (u?.ref_name && !byKind.get(words).includes(u.ref_name)) byKind.get(words).push(u.ref_name);
+  }
+  const parts = [...byKind].map(([words, names]) => ` Used by ${words}: ${names.join(', ') || 'unnamed'}.`);
+  return `This schedule can't be deleted.${parts.join('') || ' It is still in use.'}`;
+}
+
 /** Admin sentence for the result of "Check a time" (the next change is shown as a full date: it is relative to the time checked). */
 export function describeCheck(r, timeZone) {
   if (!r) return '';
