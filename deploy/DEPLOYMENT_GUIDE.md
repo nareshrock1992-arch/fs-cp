@@ -158,6 +158,20 @@ fs_cli -x "global_getvar FS_INTERNAL_KEY"
 fs_cli -x "global_getvar ENRS_API_URL"
 ```
 
+#### FreeSWITCH log level: NOTICE (required — keeps ENS PINs out of the log)
+
+FreeSWITCH writes every key a caller presses at INFO (`RECV DTMF`) and the digits collected by the IVR at DEBUG.
+Below NOTICE an ENS operator's PIN therefore lands in `freeswitch.log`. Warnings and errors are still written at NOTICE.
+
+1. In `<conf>/autoload_configs/switch.conf.xml` (package install: `/etc/freeswitch/...`, source: `/opt/freeswitch/etc/freeswitch/...`):
+   `<param name="loglevel" value="notice"/>`
+2. Apply it now, without a restart and without affecting calls: `fs_cli -x "fsctl loglevel notice"`
+3. Check: `sudo bash deploy/scripts/freeswitch-preflight.sh` → section **Logging (keypad digits)** must show no FAIL.
+4. `chmod 640` the `freeswitch.log*` files (owner freeswitch, group adm or root).
+
+> **Never run `fsctl loglevel` without a level** to "read" it: on FreeSWITCH 1.10 that sets the level to DISABLE and
+> FreeSWITCH then logs nothing, not even errors. Always give the level (`fsctl loglevel notice`).
+
 ---
 
 ### Step 7 — Generate SSL certificate
@@ -566,3 +580,4 @@ Store backups off-server. The database volume path is `deploy/postgres/data/` by
 | Redis eviction | `allkeys-lru` can evict ENRS rate-limit counters under pressure |
 | Let's Encrypt ACME | Use `--standalone` for initial issue; `--webroot -w deploy/ssl/acme` for renewals |
 | Agent Desktop | Requires WebSocket connectivity — proxy/load-balancer must support WebSocket upgrades |
+| FreeSWITCH log level | Must be NOTICE (Step 6). At INFO/DEBUG the FreeSWITCH log contains every key pressed, including ENS PINs |

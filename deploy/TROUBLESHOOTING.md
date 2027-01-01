@@ -391,6 +391,28 @@ fs_cli -x "reloadxml"
 
 ---
 
+### The FreeSWITCH log is too quiet to diagnose a call (log level NOTICE)
+
+Production runs FreeSWITCH at **NOTICE** so callers' keys (ENS PINs) never reach `freeswitch.log`. At NOTICE you still see
+warnings, errors, channel start/hangup and the platform's own `[ivr_executor]`/`[BLAST]`/`[ERS_CONF]` warnings and errors;
+the step-by-step INFO/DEBUG trace lines are not written.
+
+To trace one problem call:
+1. Raise the level for a short, planned window only: `fs_cli -x "fsctl loglevel debug"`.
+   (Never `fsctl loglevel` without a level: on FreeSWITCH 1.10 it switches logging OFF.)
+2. Reproduce the call with a test destination — **do not** let an operator type a real ENS PIN during this window.
+3. Set it back at once: `fs_cli -x "fsctl loglevel notice"`, then check: `sudo bash deploy/scripts/freeswitch-preflight.sh`.
+4. Treat the log lines written in that window as sensitive (they contain keypad digits): copy only what you need, then
+   follow the site's log retention policy.
+
+Do not set `session_loglevel` / `uuid_loglevel` to info or debug in the dialplan or scripts: the preflight rejects it.
+
+### FreeSWITCH writes no log lines at all
+
+Someone ran `fsctl loglevel` without a level (that sets DISABLE). Fix: `fs_cli -x "fsctl loglevel notice"`. No restart.
+
+---
+
 ## Socket.IO Problems
 
 ### WebSocket not connecting (browser console errors)

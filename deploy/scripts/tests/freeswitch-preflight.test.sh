@@ -19,7 +19,8 @@ cat > "${C}/sip_profiles/internal.xml" <<'EOF'
 </settings></profile>
 EOF
 echo '<configuration><settings><param name="listen-ip" value="127.0.0.1"/><param name="apply-inbound-acl" value="esl_clients"/></settings></configuration>' > "${C}/autoload_configs/event_socket.conf.xml"
-echo '<configuration/>' > "${C}/autoload_configs/switch.conf.xml"
+echo '<configuration><settings><!-- <param name="loglevel" value="debug"/> --><param name="loglevel" value="notice"/></settings></configuration>' > "${C}/autoload_configs/switch.conf.xml"
+mkdir -p "${T}/log"; : > "${T}/log/freeswitch.log"; chmod 640 "${T}/log/freeswitch.log"
 openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=10.0.0.5" -keyout "${T}/k" -out "${T}/c" >/dev/null 2>&1
 cat "${T}/k" "${T}/c" > "${T}/tls/wss.pem"; cp "${T}/tls/wss.pem" "${T}/tls/dtls-srtp.pem"
 
@@ -35,6 +36,8 @@ case "\${cmd}" in
   "global_getvar script_dir") echo "${T}/scripts" ;;
   "global_getvar certs_dir") echo "${T}/tls" ;;
   "global_getvar domain") echo "example.test" ;;
+  "global_getvar log_dir") echo "${T}/log" ;;
+  fsctl*) echo "fsctl-called" >> "${T}/fsctl.calls"; echo "+OK" ;;
   global_getvar*) echo "" ;;
   "sofia status profile internal") printf 'Name             \tinternal\nContext          \tpublic\nExt-RTP-IP       \t10.0.0.5\nExt-SIP-IP       \t10.0.0.5\nWSS-BIND-URL     \tsips:mod_sofia@10.0.0.5:7443;transport=wss\nCODECS IN        \tOPUS,PCMU\n' ;;
   "acl 192.168.10.1 agents"|"acl 192.168.10.254 agents") echo true ;;
@@ -108,6 +111,36 @@ echo "${out}" | grep -q "FS_SCRIPT_DIR in .env is /elsewhere" && ok ".env folder
 echo "${out}" | grep -q "FreeSWITCH default (ClueCon)" && ok "default ESL password: FAIL" || bad "ClueCon not flagged"
 echo "${out}" | grep -q "ClueCon" && ! echo "${out}" | grep -qE "auth |Password=" && ok "password not echoed beyond the default-name warning" || bad "password echo check"
 echo "${out}" | grep -q "SIP_DOMAIN in .env is other.test" && ok "SIP domain mismatch noted" || bad "domain mismatch"
+
+# ── logging (keypad digits / ENS PINs) ──
+out="$(run --agent-subnet 192.168.10.0/24)"
+echo "${out}" | grep -q "Saved FreeSWITCH log level is notice" && ok "log level notice: PASS (commented debug ignored)" || bad "notice not passed"
+echo "${out}" | grep -q "No INFO/DEBUG lines written" && ok "quiet log: PASS" || bad "quiet log"
+SW="${C}/autoload_configs/switch.conf.xml"; cp "${SW}" "${T}/sw.bak"
+for lv in debug info 7; do
+  echo "<configuration><settings><param name=\"loglevel\" value=\"${lv}\"/></settings></configuration>" > "${SW}"
+  out="$(run --agent-subnet 192.168.10.0/24)"; rc=$?
+  [[ ${rc} == 1 ]] && echo "${out}" | grep -q "Saved FreeSWITCH log level is ${lv}: keypad digits" && ok "saved level ${lv}: FAIL, exit 1" || bad "saved level ${lv} not rejected"
+done
+echo '<configuration><settings/></configuration>' > "${SW}"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "sets no loglevel" && ok "no saved level (= DEBUG): FAIL" || bad "missing loglevel not rejected"
+echo '<configuration><settings><param name="loglevel" value="err"/></settings></configuration>' > "${SW}"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && echo "${out}" | grep -q "warnings are not logged" && ok "level err: NOTE only (warnings hidden)" || bad "err level"
+cp "${T}/sw.bak" "${SW}"
+echo '<action application="set" data="session_loglevel=debug"/>' > "${C}/dialplan/default/zz.xml"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "per-call log level override" && ok "session_loglevel=debug in the dialplan: FAIL" || bad "per-call override not caught"
+echo '<action application="set" data="session_loglevel=notice"/>' > "${C}/dialplan/default/zz.xml"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && ok "session_loglevel=notice: allowed" || bad "notice override rejected"
+rm -f "${C}/dialplan/default/zz.xml"
+L="${T}/log/freeswitch.log"
+printf '%s 91.00%% [INFO] switch_channel.c:528 RECV DTMF x\n' "$(date -d '-2 hours' '+%Y-%m-%d %H:%M:%S.000000')" > "${L}"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && ok "old INFO line only: PASS (level lowered since)" || bad "old INFO line wrongly failed"
+printf '0123abcd-0000-4000-8000-000000000000 %s 91.00%% [DEBUG] switch_cpp.cpp:926 x\n' "$(date '+%Y-%m-%d %H:%M:%S.000000')" >> "${L}"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "writing INFO/DEBUG lines now (1 in" && ok "recent DEBUG line (uuid-prefixed): FAIL" || bad "recent DEBUG line not caught"
+: > "${L}"; chmod 644 "${L}"
+out="$(run --agent-subnet 192.168.10.0/24)"; echo "${out}" | grep -q "readable by every user (mode 644)" && ok "world-readable log: NOTE" || bad "log mode"
+chmod 640 "${L}"
+[[ ! -e "${T}/fsctl.calls" ]] && ok "never runs fsctl (no-value fsctl loglevel would DISABLE logging)" || bad "fsctl was called"
 
 PATH="/usr/bin:/bin" bash "${PF}" --env "${T}/none.env" >/dev/null 2>&1; rc=$?
 [[ ${rc} == 1 ]] && ok "no fs_cli: FAIL, exit 1" || bad "no fs_cli rc=${rc}"
