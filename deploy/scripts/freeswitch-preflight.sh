@@ -328,11 +328,18 @@ if [[ -r "${SW_CONF}" ]]; then
 else
   note "Could not read ${SW_CONF}: saved log level not checked."
 fi
-# Only an active setting counts: XML comments and Lua/shell comment lines are skipped; the level must follow the name.
+# Only an active setting counts: XML comments and Lua/shell comment lines are skipped. The level may follow the
+# name anywhere on the same line (set data="session_loglevel=debug", application="session_loglevel" data="debug",
+# uuid_loglevel <uuid> debug, Lua concatenation).
 OVR=""
-for f in $(grep -rliIE '(session|uuid)_loglevel' "${CONF_D}" "$(fs_var script_dir)" 2>/dev/null | head -50); do
-  perl -0777 -ne 's/<!--.*?-->//gs; s/^\s*(--|#).*$//mg; exit(!/(session|uuid)_loglevel["\x27]?\s*[=,\s]\s*["\x27]?(debug|info|6|7)\b/i)' "$f" 2>/dev/null && OVR="${OVR}${f} "
-done
+if command -v perl >/dev/null 2>&1; then
+  while IFS= read -r -d '' f; do
+    perl -0777 -ne 's/<!--.*?-->//gs; s/^\s*(--|#).*$//mg; exit(!/(session|uuid)_loglevel.{0,80}?(?<![\w-])(debug|info|[67])(?![\w-])/i)' "$f" 2>/dev/null \
+      && OVR="${OVR}${f} "
+  done < <(grep -rliIZE '(session|uuid)_loglevel' "${CONF_D}" "$(fs_var script_dir)" 2>/dev/null)
+else
+  note "perl is not installed: per-call log level overrides (session_loglevel / uuid_loglevel) were not checked."
+fi
 [[ -n "${OVR}" ]] && fail "A per-call log level override to info/debug is set in: ${OVR}(it would log that call's keypad digits)." "Remove the session_loglevel / uuid_loglevel line, or set it to notice."
 LOG_D="$(fs_var log_dir)"; LOG_F="${LOG_D}/freeswitch.log"
 if [[ -r "${LOG_F}" ]]; then
