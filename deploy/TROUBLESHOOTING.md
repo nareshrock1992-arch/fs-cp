@@ -401,7 +401,7 @@ To trace one problem call:
 1. Raise the level for a short, planned window only: `fs_cli -x "fsctl loglevel debug"`.
    (Never `fsctl loglevel` without a level: on FreeSWITCH 1.10 it switches logging OFF.)
 2. Reproduce the call with a test destination — **do not** let an operator type a real ENS PIN during this window.
-3. Set it back at once: `fs_cli -x "fsctl loglevel notice"`, then check: `sudo bash deploy/scripts/freeswitch-preflight.sh`.
+3. Set it back at once: `fs_cli -x "fsctl loglevel notice"`; 10 minutes later check: `sudo bash deploy/scripts/freeswitch-preflight.sh`.
 4. Treat the log lines written in that window as sensitive (they contain keypad digits): copy only what you need, then
    follow the site's log retention policy.
 

@@ -115,20 +115,35 @@ echo "${out}" | grep -q "SIP_DOMAIN in .env is other.test" && ok "SIP domain mis
 # ── logging (keypad digits / ENS PINs) ──
 out="$(run --agent-subnet 192.168.10.0/24)"
 echo "${out}" | grep -q "Saved FreeSWITCH log level is notice" && ok "log level notice: PASS (commented debug ignored)" || bad "notice not passed"
-echo "${out}" | grep -q "No INFO/DEBUG lines written" && ok "quiet log: PASS" || bad "quiet log"
+echo "${out}" | grep -q "no lines from the last 10 minutes, so the running level could not be judged" && ok "empty/rotated log: NOTE, not a PASS" || bad "empty log"
+printf '%s 91.00%% [NOTICE] switch_core.c:1 fine\n' "$(date '+%Y-%m-%d %H:%M:%S.000000')" > "${T}/log/freeswitch.log"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && echo "${out}" | grep -q "No INFO/DEBUG lines written" && ok "recent NOTICE lines only: PASS" || bad "recent NOTICE only"
+: > "${T}/log/freeswitch.log"
 SW="${C}/autoload_configs/switch.conf.xml"; cp "${SW}" "${T}/sw.bak"
-for lv in debug info 7; do
+for lv in debug info 7 DEBUG; do
   echo "<configuration><settings><param name=\"loglevel\" value=\"${lv}\"/></settings></configuration>" > "${SW}"
   out="$(run --agent-subnet 192.168.10.0/24)"; rc=$?
   [[ ${rc} == 1 ]] && echo "${out}" | grep -q "Saved FreeSWITCH log level is ${lv}: keypad digits" && ok "saved level ${lv}: FAIL, exit 1" || bad "saved level ${lv} not rejected"
 done
 echo '<configuration><settings/></configuration>' > "${SW}"
 out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "sets no loglevel" && ok "no saved level (= DEBUG): FAIL" || bad "missing loglevel not rejected"
+for lv in error warn debug5; do
+  echo "<configuration><settings><param name=\"loglevel\" value=\"${lv}\"/></settings></configuration>" > "${SW}"
+  out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "'${lv}' is not a FreeSWITCH level name" && ok "invalid level name ${lv}: FAIL (FreeSWITCH keeps DEBUG)" || bad "invalid level ${lv}"
+done
 echo '<configuration><settings><param name="loglevel" value="err"/></settings></configuration>' > "${SW}"
 out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && echo "${out}" | grep -q "warnings are not logged" && ok "level err: NOTE only (warnings hidden)" || bad "err level"
 cp "${T}/sw.bak" "${SW}"
 echo '<action application="set" data="session_loglevel=debug"/>' > "${C}/dialplan/default/zz.xml"
 out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "per-call log level override" && ok "session_loglevel=debug in the dialplan: FAIL" || bad "per-call override not caught"
+echo '<action application="export" data="{Session_LogLevel=DEBUG}"/>' > "${C}/dialplan/default/zz.xml"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && ok "override in other letter case: FAIL" || bad "mixed-case override missed"
+echo 'session:execute("set", "uuid_loglevel=7")' > "${T}/scripts/zz.lua"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "zz.lua" && ok "numeric override in a Lua script: FAIL" || bad "script override missed"
+printf -- '-- session:execute("set", "session_loglevel=debug")\n' > "${T}/scripts/zz.lua"
+printf '<!-- <action application="set" data="session_loglevel=debug"/> -->\n' > "${C}/dialplan/default/zz.xml"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && ok "commented-out overrides (Lua and XML): ignored" || bad "commented override failed"
+rm -f "${T}/scripts/zz.lua"
 echo '<action application="set" data="session_loglevel=notice"/>' > "${C}/dialplan/default/zz.xml"
 out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && ok "session_loglevel=notice: allowed" || bad "notice override rejected"
 rm -f "${C}/dialplan/default/zz.xml"
@@ -136,7 +151,12 @@ L="${T}/log/freeswitch.log"
 printf '%s 91.00%% [INFO] switch_channel.c:528 RECV DTMF x\n' "$(date -d '-2 hours' '+%Y-%m-%d %H:%M:%S.000000')" > "${L}"
 out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 0 ]] && ok "old INFO line only: PASS (level lowered since)" || bad "old INFO line wrongly failed"
 printf '0123abcd-0000-4000-8000-000000000000 %s 91.00%% [DEBUG] switch_cpp.cpp:926 x\n' "$(date '+%Y-%m-%d %H:%M:%S.000000')" >> "${L}"
-out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "writing INFO/DEBUG lines now (1 in" && ok "recent DEBUG line (uuid-prefixed): FAIL" || bad "recent DEBUG line not caught"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "in the last 10 minutes (1)" && ok "recent DEBUG line (uuid first): FAIL" || bad "recent DEBUG line not caught"
+printf '%s 91.00%% [INFO] switch_channel.c:528 RECV DTMF x\n' "$(date '+%Y-%m-%d %H:%M:%S.000000')" > "${L}"
+out="$(run --agent-subnet 192.168.10.0/24)"; [[ $? == 1 ]] && echo "${out}" | grep -q "in the last 10 minutes (1)" && ok "recent INFO line (time first): FAIL" || bad "recent time-first INFO line not caught"
+chmod 000 "${L}"; out="$(run --agent-subnet 192.168.10.0/24)"; rc=$?; chmod 640 "${L}"
+if [[ $(id -u) == 0 ]]; then echo "SKIP  unreadable log (running as root)"; else
+  [[ ${rc} == 0 ]] && echo "${out}" | grep -q "Cannot read .*freeswitch.log" && ok "unreadable log: NOTE, exit 0" || bad "unreadable log"; fi
 : > "${L}"; chmod 644 "${L}"
 out="$(run --agent-subnet 192.168.10.0/24)"; echo "${out}" | grep -q "readable by every user (mode 644)" && ok "world-readable log: NOTE" || bad "log mode"
 chmod 640 "${L}"

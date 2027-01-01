@@ -166,7 +166,7 @@ Below NOTICE an ENS operator's PIN therefore lands in `freeswitch.log`. Warnings
 1. In `<conf>/autoload_configs/switch.conf.xml` (package install: `/etc/freeswitch/...`, source: `/opt/freeswitch/etc/freeswitch/...`):
    `<param name="loglevel" value="notice"/>`
 2. Apply it now, without a restart and without affecting calls: `fs_cli -x "fsctl loglevel notice"`
-3. Check: `sudo bash deploy/scripts/freeswitch-preflight.sh` → section **Logging (keypad digits)** must show no FAIL.
+3. Check **10 minutes later** (lines written before the change still count): `sudo bash deploy/scripts/freeswitch-preflight.sh` → section **Logging (keypad digits)** must show no FAIL.
 4. `chmod 640` the `freeswitch.log*` files (owner freeswitch, group adm or root).
 
 > **Never run `fsctl loglevel` without a level** to "read" it: on FreeSWITCH 1.10 that sets the level to DISABLE and

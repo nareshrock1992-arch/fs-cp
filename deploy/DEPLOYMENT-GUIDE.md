@@ -282,6 +282,10 @@ fs_cli -x "global_getvar ENRS_API_URL"
 
 Both must return non-empty values.
 
+**FreeSWITCH log level must be NOTICE** (below it, the FreeSWITCH log contains every key a caller presses, including
+ENS PINs). Set it and check it as described in `DEPLOYMENT_GUIDE.md` → Step 6 → "FreeSWITCH log level: NOTICE";
+`sudo bash scripts/freeswitch-preflight.sh` rejects debug/info. Never run `fsctl loglevel` without a level (it turns logging off).
+
 ### Step 3 — Generate TLS certificate (first deploy only)
 
 If you do not have a TLS certificate, generate a self-signed one:
