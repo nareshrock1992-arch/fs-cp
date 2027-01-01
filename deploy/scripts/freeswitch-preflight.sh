@@ -307,6 +307,63 @@ else
   note "SIP_DOMAIN not in .env (FreeSWITCH domain is ${FSDOM})."
 fi
 
+# ── 11. Logging: keypad digits (ENS PINs) must not reach the FreeSWITCH log ────
+# FreeSWITCH core writes every received DTMF digit at INFO ("RECV DTMF") and digits collected by
+# getDigits at DEBUG, so an operator's ENS PIN lands in freeswitch.log below NOTICE. Production: NOTICE.
+# Read-only: the saved setting, per-call overrides and the levels FreeSWITCH is writing right now.
+# Never run "fsctl loglevel" without a value to read the level: on FreeSWITCH 1.10 that SETS it to DISABLE.
+head_ "Logging (keypad digits)"
+lvl_num() { case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+  console|0) echo 0 ;; alert|1) echo 1 ;; crit|2) echo 2 ;; err|3) echo 3 ;; warning|4) echo 4 ;;
+  notice|5) echo 5 ;; info|6) echo 6 ;; debug|7) echo 7 ;; *) echo "" ;; esac; }
+CONF_D="$(fs_var conf_dir)"; SW_CONF="${CONF_D}/autoload_configs/switch.conf.xml"
+LOGFIX="In ${SW_CONF}: <param name=\"loglevel\" value=\"notice\"/>, then apply without a restart: fs_cli -x 'fsctl loglevel notice'"
+if [[ -r "${SW_CONF}" ]]; then
+  LV="$(xml_param "${SW_CONF}" loglevel)"; LN="$(lvl_num "${LV}")"
+  if [[ -z "${LV}" ]]; then fail "switch.conf.xml sets no loglevel: FreeSWITCH then logs at DEBUG, so keypad digits (ENS PINs) are written to its log." "${LOGFIX}"
+  elif [[ -z "${LN}" ]]; then fail "switch.conf.xml loglevel '${LV}' is not a FreeSWITCH level name: FreeSWITCH then keeps DEBUG and logs keypad digits (ENS PINs)." "${LOGFIX} (valid names: console alert crit err warning notice info debug)"
+  elif (( LN >= 6 )); then fail "Saved FreeSWITCH log level is ${LV}: keypad digits (ENS PINs) are written to the FreeSWITCH log." "${LOGFIX}"
+  elif (( LN < 4 )); then note "Saved FreeSWITCH log level is ${LV}: warnings are not logged either." "Use notice: digits stay out, warnings and errors stay in."
+  else pass "Saved FreeSWITCH log level is ${LV} (keypad digits not logged; warnings and errors kept)"; fi
+else
+  note "Could not read ${SW_CONF}: saved log level not checked."
+fi
+# Only an active setting counts: XML comments and Lua/shell comment lines are skipped. The level may follow the
+# name anywhere on the same line (set data="session_loglevel=debug", application="session_loglevel" data="debug",
+# uuid_loglevel <uuid> debug, Lua concatenation).
+OVR=""
+if command -v perl >/dev/null 2>&1; then
+  while IFS= read -r -d '' f; do
+    perl -0777 -ne 's/<!--.*?-->//gs; s/^\s*(--|#).*$//mg; exit(!/(session|uuid)_loglevel.{0,80}?(?<![\w-])(debug|info|[67])(?![\w-])/i)' "$f" 2>/dev/null \
+      && OVR="${OVR}${f} "
+  done < <(grep -rliIZE '(session|uuid)_loglevel' "${CONF_D}" "$(fs_var script_dir)" 2>/dev/null)
+else
+  note "perl is not installed: per-call log level overrides (session_loglevel / uuid_loglevel) were not checked."
+fi
+[[ -n "${OVR}" ]] && fail "A per-call log level override to info/debug is set in: ${OVR}(it would log that call's keypad digits)." "Remove the session_loglevel / uuid_loglevel line, or set it to notice."
+LOG_D="$(fs_var log_dir)"; LOG_F="${LOG_D}/freeswitch.log"
+if [[ -r "${LOG_F}" ]]; then
+  # Lines written in the last 10 minutes at INFO/DEBUG prove the running level is too low (the file keeps older lines).
+  # FreeSWITCH writes local server time; run this check on the FreeSWITCH server itself (same clock and time zone).
+  WINDOW="$(tail -n 5000 "${LOG_F}" | awk -v since="$(date -d '-10 min' '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+    '{ t = ""; if ($1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) t = $1 " " substr($2,1,8);
+       else if ($2 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) t = $2 " " substr($3,1,8);   # "<call uuid> <date> <time>"
+       if (t != "" && since != "" && t >= since) print }')"
+  LINES10="$(printf '%s' "${WINDOW}" | grep -c . || true)"
+  RECENT="$(printf '%s' "${WINDOW}" | grep -cE '\[(INFO|DEBUG)\]' || true)"
+  if [[ "${LINES10:-0}" -eq 0 ]]; then
+    note "freeswitch.log has no lines from the last 10 minutes, so the running level could not be judged (the saved level above still applies)." "Check again after some calls, or after 10 minutes of normal traffic."
+  elif [[ "${RECENT:-0}" -gt 0 ]]; then
+    fail "FreeSWITCH wrote INFO/DEBUG lines in the last 10 minutes (${RECENT}): the running log level is below NOTICE (or was, less than 10 minutes ago)." "fs_cli -x 'fsctl loglevel notice' (no restart), set it in switch.conf.xml so it stays after a restart, then run this check again after 10 minutes."
+  else
+    pass "No INFO/DEBUG lines written to freeswitch.log in the last 10 minutes"
+  fi
+  PERM="$(stat -c '%a' "${LOG_F}" 2>/dev/null)"
+  [[ -n "${PERM}" && "${PERM: -1}" =~ [4-7] ]] && note "freeswitch.log is readable by every user (mode ${PERM})." "chmod 640 ${LOG_D}/freeswitch.log* (owner freeswitch, group adm or root)."
+else
+  note "Cannot read ${LOG_F} (run with sudo): the running log level was not checked."
+fi
+
 echo
 echo "SUMMARY: ${NP} PASS / ${NN} NOTE / ${NF} FAIL"
 [[ ${NF} -eq 0 ]] && echo "Nothing blocks calls. Read the NOTE lines once." || echo "Fix the FAIL lines (each has its Fix), then run this again."
